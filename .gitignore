@@ -1,2 +1,5 @@
 .DS_Store
 .test-work/
+__pycache__/
+*.py[cod]
+skills/qa-explore/references/local.md

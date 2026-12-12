@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Покрытие сценариев OpenSpec модульными и интеграционными тестами Jest.
+
+Берёт сценарии из `openspec show <изменение или спецификация> --json` и результаты
+из `jest --json`, сопоставляет их и печатает, какие сценарии без теста, с упавшим
+или только пропущенным тестом.
+
+Имена сравниваются в порядке возможность → требование → сценарий.
+Проверка обоих уровней: --openspec plan.json --jest int.json --jest unit.json --tasks tasks.md
+Без --tasks возможен разбор одного или нескольких отчётов без проверки уровня.
+Коды: 0 - сверка прошла, 1 - пробел, известный баг или ошибка прогона, 2 - неверный вход.
+"""
+import argparse
+from pathlib import Path
+import re
+import json
+import sys
+import unicodedata
+
+
+def norm(text):
+    return ' '.join(unicodedata.normalize('NFC', str(text)).split())
+
+
+def delta_requirements(delta):
+    return delta.get('requirements') or [delta.get('requirement') or {}]
+
+
+def read_openspec(data):
+    """Сценарии (возможность, требование, сценарий) для ADDED и MODIFIED или всей спецификации,
+    плюс удалённые и переименованные требования изменения."""
+    scenarios, removed, renamed = [], [], []
+    if isinstance(data.get('deltas'), list):
+        for delta in data['deltas']:
+            operation = str(delta.get('operation', '')).upper()
+            capability = delta.get('spec', '')
+            if operation not in ('ADDED', 'MODIFIED', 'RENAMED', 'REMOVED'):
+                raise ValueError('Неизвестный тип изменения ' + operation)
+            if operation in ('ADDED', 'MODIFIED'):
+                for req in delta_requirements(delta):
+                    if not req.get('scenarios'):
+                        raise ValueError('Требование без сценариев')
+                    for sc in req.get('scenarios') or []:
+                        scenarios.append((capability, req.get('name', ''), sc.get('name', '')))
+            elif operation == 'REMOVED':
+                for req in delta_requirements(delta):
+                    if norm(req.get('name', '')):
+                        removed.append((capability, req.get('name', '')))
+            elif operation == 'RENAMED':
+                rename = delta.get('rename') or {}
+                if norm(rename.get('from', '')):
+                    renamed.append((capability, rename.get('from', ''), rename.get('to', '')))
+    elif isinstance(data.get('requirements'), list):
+        capability = data.get('id', '')
+        for req in data['requirements']:
+            if not req.get('scenarios'):
+                raise ValueError('Основное требование без сценариев')
+            for sc in req['scenarios']:
+                scenarios.append((capability, req.get('name', ''), sc.get('name', '')))
+    if any(not isinstance(x, str) or not norm(x) for row in scenarios for x in row):
+        raise ValueError('Неполное имя возможности, требования или сценария')
+    return scenarios, removed, renamed
+
+
+def tests_from_jest(data, report, number):
+    tests, broken, files = [], [], []
+    suites = data.get('testResults')
+    if not isinstance(suites, list) or not isinstance(data.get('success'), bool):
+        raise ValueError('Нужны testResults и success в ' + report)
+    if not suites or not data['success'] or data.get('wasInterrupted') or any(
+            data.get(k) for k in ('numFailedTestSuites', 'numRuntimeErrorTestSuites', 'numFailedTests')):
+        broken.append(report)
+    for suite in suites:
+        path, results = suite.get('name'), suite.get('assertionResults')
+        if not isinstance(path, str) or not path or not isinstance(results, list):
+            raise ValueError('Неизвестный формат файла Jest в ' + report)
+        files.append(path)
+        if suite.get('status') != 'passed' or not results:
+            broken.append(path)
+        for a in results:
+            ancestors, title = a.get('ancestorTitles'), a.get('title')
+            if not (isinstance(ancestors, list) and all(isinstance(x, str) for x in ancestors)
+                    and isinstance(title, str) and norm(title)
+                    and a.get('status') in ('passed', 'failed', 'pending', 'skipped', 'todo', 'disabled')):
+                raise ValueError('Неполный результат теста в ' + path)
+            if a['status'] == 'failed':
+                broken.append(path)
+            tests.append(dict(file=path, run=number, ancestors=list(map(norm, ancestors)),
+                              title=norm(title), status=a['status'], failing=bool(a.get('failing'))))
+    for k, count in (('numTotalTests', len(tests)), ('numTotalTestSuites', len(suites))):
+        if k in data and data[k] != count:
+            broken.append(report + ' (' + k + ')')
+    return tests, broken, files
+
+
+def task_rows(path):
+    # Standard headings and one task per line. Never guess a missing level.
+    level = capability = None
+    for line in Path(path).read_text(encoding='utf-8').splitlines():
+        if line.startswith('## '):
+            heading = re.fullmatch(r'##\s+(?:\d+[.)]?\s+)?(Модульные тесты|Интеграционные тесты|unit|integration)(?:\s*:?\s+(.+?))?\s*', line, re.I)
+            level = None
+            if heading:
+                level = 1 if heading[1].lower() in ('unit', 'модульные тесты') else 0
+                capability = norm(heading[2] or '').strip('`')
+        elif level is not None and re.match(r'\s*[-*+]\s+\[[ xX]\]\s+', line):
+            body = re.sub(r'^\s*[-*+]\s+\[[ xX]\]\s+(?:\d+(?:\.\d+)*[.)]?\s+)?', '', line)
+            yield level, capability, norm(body)
+
+
+def task_problems(path, unique, mapped):
+    rows = list(task_rows(path))
+    used = set()
+    for c, r, s in unique:
+        matches = []
+        for i, (level, cap, body) in enumerate(rows):
+            if cap and cap != c:
+                continue
+            for phrase in (f'«{r}» / «{s}»', f'{r} / {s}'):
+                if body.startswith(phrase) and body[len(phrase):].startswith((' - ', ' в ')):
+                    matches.append((i, level, body[len(phrase):].strip()))
+                    break
+        label = f'{c} / {r} / {s}'
+        if len(matches) != 1 or matches[0][0] in used:
+            yield 'Не найдена единственная задача: ' + label
+            continue
+        i, level, tail = matches[0]
+        used.add(i)
+        test = mapped.get((c, r, s))
+        if test:
+            if test['run'] != level:
+                yield 'Другой уровень: ' + label
+            filename = re.match(r'(?:-|в)\s+(?:`([^`]+)`|(\S+))', tail)
+            expected = (filename[1] or filename[2]).rstrip(',.') if filename else ''
+            actual = test['file'].replace('\\', '/')
+            if not expected or not (actual == expected or actual.endswith('/' + expected)):
+                yield 'Проверь путь теста: ' + label
+    for i, (_, _, body) in enumerate(rows):
+        if i not in used:
+            yield 'Задача без однозначного сценария: ' + body
+
+
+def main(argv=None):
+    try:
+        return evaluate(argv)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        print(f'Неверные данные: {error}')
+        return 2
+
+
+def evaluate(argv=None):
+    parser = argparse.ArgumentParser(description='Покрытие сценариев OpenSpec тестами Jest')
+    parser.add_argument('--openspec', required=True, help='вывод openspec show <имя> --json')
+    parser.add_argument('--jest', required=True, action='append',
+                        help='вывод jest --json; модульные и интеграционные - флаг на каждый файл')
+    parser.add_argument('--tasks', help='tasks.md с уровнями. Первый --jest для integration, второй для unit')
+    parser.add_argument('--base-spec', action='append', default=[],
+                        help='JSON основной возможности, повторить для каждой покрываемой возможности')
+    args = parser.parse_args(argv)
+    if args.tasks and len(args.jest) != 2:
+        raise ValueError('Для --tasks нужны два отчёта, сначала int, затем unit')
+    try:
+        spec = json.load(open(args.openspec, encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        print(f'Не прочитать входной файл: {error}')
+        return 2
+    if not isinstance(spec, dict):
+        print('Не тот формат: нужен JSON-объект из openspec show --json и из jest --json')
+        return 2
+    runs = []
+    for path in args.jest:
+        try:
+            data = json.load(open(path, encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            print(f'Не прочитать входной файл {path}: {error}')
+            return 2
+        if not isinstance(data, dict):
+            print(f'Не тот формат {path}: нужен JSON-объект из jest --json')
+            return 2
+        runs.append(data)
+
+    errors = [x.get('message', '') for x in spec.get('status') or [] if isinstance(x, dict) and x.get('severity') == 'error']
+    if errors:
+        print('OpenSpec вернул ошибку вместо изменения: ' + '; '.join(errors))
+        return 2
+
+    scenarios, removed, renamed = read_openspec(spec)
+    # A test-only change can have an empty delta. Merge the selected published
+    # contracts, leaving a changed, renamed or removed requirement to its delta.
+    replaced = {(norm(c), norm(r)) for c, r, _ in scenarios + renamed}
+    replaced.update((norm(c), norm(r)) for c, r in removed)
+    for path in args.base_spec:
+        original = json.loads(Path(path).read_text(encoding='utf-8'))
+        if (not original.get('requirements') or 'deltas' in original or not original.get('id')
+                or any(row.get('severity') == 'error' for row in original.get('status') or [])):
+            raise ValueError('Нет данных основной спецификации в ' + path)
+        main_rows, _, _ = read_openspec(original)
+        scenarios.extend(row for row in main_rows if (norm(row[0]), norm(row[1])) not in replaced)
+    tests, broken, files = [], [], set()
+    for index, (report, data) in enumerate(zip(args.jest, runs)):
+        run_tests, run_broken, run_files = tests_from_jest(data, report, index)
+        tests += run_tests
+        broken += run_broken
+        for path in run_files:
+            if path in files:
+                broken.append('Файл в нескольких наборах: ' + path)
+            files.add(path)
+    if not scenarios and not removed and not renamed:
+        print('В выводе OpenSpec нет сценариев (ADDED/MODIFIED или требований спецификации). '
+              'Проверь, что передан вывод openspec show <имя> --json, а не другой файл.')
+        return 1
+
+    seen, dups = set(), set()
+    for capability, req, sc in scenarios:
+        key = (norm(capability), norm(req), norm(sc))
+        if key in seen:
+            dups.add(f'{capability} / «{req}» / «{sc}»')
+        seen.add(key)
+    unique = list(dict.fromkeys((norm(c), norm(r), norm(s)) for c, r, s in scenarios))
+    current = {(c, r) for c, r, _ in unique}
+
+    missing, outside, failed, skipped, known_bugs, ok = [], [], [], [], [], []
+    mapped, duplicates = {}, []
+    for c, r, s in unique:
+        label = f'{c} / «{r}» / «{s}»'
+        candidates = [t for t in tests if t['title'] == s and r in t['ancestors']]
+        matched = [t for t in candidates if t['ancestors'] == [c, r]]
+        if len(matched) > 1:
+            duplicates.append(label)
+        if not matched:
+            (outside if candidates else missing).append(label)
+        elif any(t['status'] == 'failed' for t in matched):
+            failed.append(label)
+        elif all(t['status'] in ('pending', 'skipped', 'todo', 'disabled') for t in matched):
+            skipped.append(label)
+        elif any(t['failing'] for t in matched if t['status'] == 'passed'):
+            known_bugs.append(label)
+        elif len(matched) == 1 and matched[0]['status'] == 'passed':
+            mapped[c, r, s] = matched[0]
+            ok.append(label)
+
+    extra = sorted({f"{t['file']}: «{' › '.join(t['ancestors'])}» › «{t['title']}»"
+                    for t in tests for c, r in current
+                    if c in t['ancestors'] and r in t['ancestors'] and (t['ancestors'] != [c, r] or (c, r, t['title']) not in seen)})
+
+    stale = sorted({f"{t['file']}: «{' › '.join(t['ancestors'])}» › «{t['title']}» (требование «{name}» {what})"
+                    for t in tests
+                    for c, name, what in [(norm(c), norm(n), 'удалено') for c, n in removed]
+                    + [(norm(c), norm(f), 'переименовано') for c, f, _ in renamed]
+                    if (c, name) not in current and c in t['ancestors'] and name in t['ancestors']})
+
+    renamed_without_scenarios = sorted({f'{c} / «{f}» → «{to}»' for c, f, to in renamed
+                                        if (norm(c), norm(to)) not in current})
+
+    def block(title, items):
+        if items:
+            print(title)
+            for item in items:
+                print(f'  - {item}')
+
+    mismatches = list(task_problems(args.tasks, unique, mapped)) if args.tasks else []
+    block('Ошибки или пересечения прогонов Jest, включая файлы, которые не запустились:', sorted(set(broken)))
+    block('Несколько тестов на один сценарий:', duplicates)
+    block('Расхождения с tasks.md:', mismatches)
+    block('Повторяющиеся сценарии (одинаковое название в одном требовании - переименовать, иначе один тест закроет оба):', sorted(dups))
+    block('Сценарии без теста:', missing)
+    block('Сценарии, где тест есть, но не под describe возможности (добавить внешний describe с именем возможности):', outside)
+    block('Сценарии с упавшим тестом:', failed)
+    block('Сценарии только с пропущенными тестами (skip, todo):', skipped)
+    block('Сценарии с известным багом (it.failing: требование пока не выполняется, нужен тикет; архив ждёт решения):', known_bugs)
+    block('Тесты под требованием, но без такого сценария (переименован или лишний?):', extra)
+    block('Тесты удалённого или переименованного требования (удалить, перенести по Migration или переименовать describe):', stale)
+    block('Переименованные требования без MODIFIED под новым именем (сценарии не проверить - добавить MODIFIED со всеми сценариями):', renamed_without_scenarios)
+    print(f'Совпадений по именам с прошедшими тестами: {len(ok)} из {len(unique)}')
+    if any((broken, dups, duplicates, mismatches, missing, outside, failed, skipped,
+            stale, renamed_without_scenarios, extra, known_bugs)):
+        print('Сверка не пройдена. Условия выше требуют разбора.')
+        return 1
+    if not unique:
+        print('В изменении только REMOVED или RENAMED: сценариев для проверки нет, тестов удалённых требований не осталось')
+    else:
+        print('Покрытие сценариев полное' + (', уровни и пути сверены' if args.tasks else ' по именам, уровни не проверены'))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
