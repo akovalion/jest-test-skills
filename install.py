@@ -2,20 +2,29 @@
 import argparse
 from datetime import datetime
 import hashlib
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
 
 
-NAMES = (
-    "unit-tests", "integration-tests", "test-review", "qa-explore", "qa-propose",
-    "qa-apply", "qa-update", "qa-verify", "qa-archive",
-)
 PROFILE = Path("references/local.md")
 SOURCE = Path(__file__).resolve().parent / "skills"
 HOME = Path.home().resolve()
 TARGET = HOME / ".gigacode" / "skills"
 BACKUPS = HOME / "gigacode-skills-backups"
+sys.dont_write_bytecode = True
+audit_path = SOURCE / "qa-explore/scripts/preflight.py"
+if audit_path.resolve() != audit_path or not audit_path.is_file():
+    sys.exit("В комплекте недоступна проверка preflight.py. Замена не начата.")
+spec = importlib.util.spec_from_file_location("preflight", audit_path)
+preflight = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(preflight)
+NAMES = preflight.NAMES
 REFERENCES = {
     "qa-explore": "flow quality",
     "integration-tests": "assessment backend frontend implementation network postgres quick-routes recon review setup",
@@ -23,7 +32,7 @@ REFERENCES = {
                    "openspec openspec-checks patterns quick-routes recon review standard"),
 }
 SCRIPTS = {
-    "qa-explore": "handoff plan_check questions selftest",
+    "qa-explore": "handoff plan_check preflight questions selftest",
     "unit-tests": "mutation_check selftest spec_coverage",
 }
 
@@ -134,14 +143,77 @@ def install(expected, previous, changed):
     print(f"Прежние папки: {saved}")
 
 
+def tool_version(name):
+    # Ignore relative PATH entries and run version checks outside the selected project.
+    search = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p))
+    tool = shutil.which(name, path=search)
+    if not tool:
+        return None
+    env = dict(PATH=search, HOME=str(HOME), LANG="C", DO_NOT_TRACK="1",
+               OPENSPEC_TELEMETRY="0", OPENSPEC_NO_UPDATE_CHECK="1",
+               npm_config_offline="true", npm_config_update_notifier="false",
+               npm_config_logs_max="0", NO_COLOR="1")
+    try:
+        version = subprocess.run([tool, "--version"], env=env, cwd=HOME,
+                                 stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=5, check=True).stdout
+        found = re.search(rb"(?<!\d)(\d+\.\d+\.\d+)", version)
+        if found:
+            return found[1].decode("ascii")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def show_tools():
+    print("Python", sys.version.split()[0])
+    versions = {name: tool_version(name) for name in ("node", "npm", "openspec")}
+    for name, value in versions.items():
+        print(f"{name}: {value or 'версия недоступна в этой оболочке'}")
+    if versions["node"] and tuple(map(int, versions["node"].split("."))) < (22, 20, 0):
+        print("Для npm-версии OpenSpec 2.2.0 нужен Node.js 22.20.0+. Версию проекта не меняю.")
+    if not versions["openspec"]:
+        print("Explore доступен. Для полного цикла нужен доступный OpenSpec CLI.")
+    elif versions["openspec"] != "2.2.0":
+        print("Установлен другой OpenSpec. Скиллы сверят команды с этой версией.")
+    if not versions["node"] or not versions["npm"]:
+        print("Для прогонов Jest должны быть доступны Node.js и npm.")
+
+
+def report(projects):
+    result = preflight.Audit().inspect(TARGET, projects)
+    print(f"Локальная проверка. Файлов просмотрено {result['files']}.")
+    for item in result["findings"]:
+        where = item["file"]
+        if item.get("line"):
+            where += ":" + str(item["line"])
+        detail = " " + item["skill"] if item.get("skill") else ""
+        print(f"• {item['message']}{detail} ({preflight.safe_path(where)})")
+    if result["extra"]:
+        print(f"Дополнительно замечаний: {result['extra']}")
+    if result["total"]:
+        print("Есть замечания. Содержимое памяти и сторонние файлы сохранены.")
+        print("При обычном запуске qa-explore агент уточнит их влияние.")
+    else:
+        print("В доступных файлах совпадений с известными конфликтами нет.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Скиллы Jest и OpenSpec для GigaCode. По умолчанию только просмотр.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="сверить файлы с комплектом")
     mode.add_argument("--apply", action="store_true", help="установить с резервной копией")
+    parser.add_argument("--project", type=Path, action="append", default=[],
+                        help="дополнительно проверить корень конкретного проекта")
+    parser.add_argument("--tools", action="store_true", help="показать версии Node.js, npm и OpenSpec")
     args = parser.parse_args()
     require(sys.version_info >= (3, 9), "Нужен Python 3.9 или новее")
+    projects = [p.resolve(strict=True) for p in args.project]
+    require(all(p.is_dir() for p in projects), "Нужна папка проекта")
     expected, previous = plan()
+    if args.tools:
+        show_tools()
+    report(projects)
     changed = [name for name in NAMES if expected[name] != previous[name]]
     print(f"Каталог: {TARGET}")
     for name in NAMES:
@@ -155,7 +227,8 @@ def main():
             print("Предпросмотр. Для установки закрой GigaCode и запусти с --apply.")
             return 0
         install(expected, previous, changed)
-    print("9/9. Файлы совпадают с комплектом. Проверь /skills в новой сессии GigaCode.")
+    print("9/9. Файлы проверены на диске.")
+    print("В новой сессии GigaCode открой модуль и работай как обычно с /skills qa-explore.")
     return 0
 
 

@@ -16,6 +16,9 @@ spec.loader.exec_module(pc)
 oq_spec = importlib.util.spec_from_file_location('questions', source.with_name('questions.py'))
 oq = importlib.util.module_from_spec(oq_spec)
 oq_spec.loader.exec_module(oq)
+audit_spec = importlib.util.spec_from_file_location('preflight', source.with_name('preflight.py'))
+audit = importlib.util.module_from_spec(audit_spec)
+audit_spec.loader.exec_module(audit)
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')
 VERDICTS = {'plan': {'ok', 'changes', 'limited'}, 'begin': {'started'},
@@ -139,8 +142,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--module', type=Path, default=Path.cwd())
     parser.add_argument('--change')
+    parser.add_argument('--workspace', type=Path, help='Explicitly permitted workspace containing the module')
     args = parser.parse_args()
-    state = inspect(args.module.resolve(strict=True), args.change)
+    module = args.module.resolve(strict=True)
+    roots = [module]
+    if args.workspace:
+        workspace = args.workspace.resolve(strict=True)
+        if workspace != module and workspace not in module.parents:
+            raise ValueError('Workspace does not contain the module')
+        roots.append(workspace)
+    state = inspect(module, args.change)
+    managed = Path.home().resolve() / '.gigacode' / 'skills'
+    personal = source.parents[2] == managed
+    state['preflight'] = audit.Audit().inspect(managed, roots, personal=personal)
     print(json.dumps(state, ensure_ascii=False, indent=2))
 
 
