@@ -56,10 +56,19 @@ with tempfile.TemporaryDirectory() as folder:
     check(state()['review_mode'] == 'incomplete', 'incomplete plan')
     for file in ('proposal.md', 'design.md'):
         (change / file).write_text(file, encoding='utf-8')
+    (change / 'design.md').write_text('coverage-policy: {"combined":{"files":["index.js"],"goals":{"lines":90},"baseline":{}}}\n')
     tasks = change / 'tasks.md'
-    tasks.write_text('- [ ] 1.1 sample\n', encoding='utf-8')
+    raw = '- **WHEN** package sent\n- **THEN** success'
+    scenarios = [dict(name=n, rawText=raw) for n in ('Old', 'New')]
+    contract = dict(name='Ship', text='SHALL ship.', scenarios=scenarios)
+    draft = ('## unit: parcel\n- [ ] 1.1 «Ship» / «Old» - `old.test.js`, verify result\n'
+             '## integration: parcel\n- [ ] 2.1 «Ship» / «New» - `new.test.js`, verify result\n')
+    (module / 'new.test.js').write_text('second test')
+    tasks.write_text(draft, encoding='utf-8')
     (change / 'specs' / 'parcel').mkdir(parents=True)
-    (change / 'specs' / 'parcel' / 'spec.md').write_text('contract', encoding='utf-8')
+    (change / 'specs' / 'parcel' / 'spec.md').write_text(
+        '## ADDED Requirements\n### Requirement: Ship\nSHALL ship.\n' +
+        ''.join('#### Scenario: ' + item['name'] + '\n' + raw + '\n' for item in scenarios))
     test = module / 'old.test.js'
     test.write_text('legacy', encoding='utf-8')
     plan = state()
@@ -73,22 +82,59 @@ with tempfile.TemporaryDirectory() as folder:
     source.write_text('v1', encoding='utf-8')
     check(record('begin', 'started')['review_mode'] == 'resume-apply', 'interrupted Apply')
     test.write_text('updated', encoding='utf-8')
-    tasks.write_text('- [x] 1.1 sample\n', encoding='utf-8')
+    tasks.write_text(draft.replace('[ ]','[x]'), encoding='utf-8')
     applied = record('apply', 'partial')
     check(applied['plan_id'] == plan['plan_id'] and applied['files_id'] != plan['files_id'], 'checkbox and tests')
     check(applied['review_mode'] == 'tests' and applied['reports']['apply']['result'] == 'partial', 'partial Apply')
     record('tests', 'changes')
     check(record('apply', 'done')['current'] == ['plan', 'begin', 'apply'], 'fix needs review')
     record('tests', 'ok')
-    verified = record('verify', 'final')
+    checked = record('verify', 'final')
+    check('verify' not in checked['current'], 'unproven coverage blocks final')
+    folder = Path(plan['task']) / 'coverage-proof/combined'
+    folder.mkdir(parents=True)
+    config = dict(rootDir=str(module))
+    (folder / 'config.json').write_text(json.dumps(dict(globalConfig=config,configs=[config])))
+    totals = {k:dict(total=1, covered=1, pct=100) for k in ('statements','lines','functions','branches')}
+    (folder / 'coverage-summary.json').write_text(json.dumps({'total':totals, str(source):totals}))
+    helper = SCRIPT.parents[2] / 'unit-tests/scripts/coverage_gate.py'
+    result = subprocess.check_output([sys.executable, '-IB', str(helper)], cwd=module,
+                                     env=dict(os.environ, QA_WORK_ROOT=str(base / '.test-work')))
+    with Path(checked['reports']['verify']['path']).open('a') as stream:
+        stream.write('coverage-receipt: ' + json.loads(result)['receipt'] + '\n')
+    check('verify' not in state()['current'], 'coverage without original reports is insufficient')
+    task = Path(plan['task'])
+    (task / 'show.json').write_text(json.dumps(dict(id='parcel', deltas=[
+        dict(spec='parcel',operation='ADDED',requirement=contract)])))
+    (task / 'strict.json').write_text(json.dumps(dict(items=[dict(id='parcel',type='change',valid=True)])))
+    for level, title in [('unit', 'Old'), ('integration', 'New')]:
+        case = dict(ancestorTitles=['parcel', 'Ship'], title=title, status='passed',
+                    numPassingAsserts=1, retryReasons=[], invocations=1, failing=False)
+        suite = dict(name=str(module / (title.lower()+'.test.js')), status='passed', assertionResults=[case])
+        (task / (level + '.json')).write_text(json.dumps(dict(success=True, wasInterrupted=False,
+            numTotalTests=1, numPassedTests=1, numTotalTestSuites=1, numPassedTestSuites=1, testResults=[suite])))
+    claim = subprocess.check_output([sys.executable, '-IB', str(helper.with_name('verify_evidence.py')),
+                                     '--openspec','show.json','--validation','strict.json',
+                                     '--unit','unit.json','--integration','integration.json'],
+                                     cwd=module, env=dict(os.environ, QA_WORK_ROOT=str(base / '.test-work')))
+    with Path(checked['reports']['verify']['path']).open('a') as stream:
+        stream.write(claim.decode())
+    verified = state()
     check(verified['current'] == ['plan', 'begin', 'apply', 'tests', 'verify'], 'all reports present')
+    for name in ('show.json','strict.json','unit.json','integration.json'):
+        path = task / name
+        prior = path.read_bytes()
+        path.write_bytes(prior + b'\n')
+        check('verify' not in state()['current'], 'changed evidence revokes final ' + name)
+        path.write_bytes(prior)
+    check('verify' in state()['current'], 'restored original measurements')
     pending = Path(plan['task']) / 'oq-pending.md'
     pending.write_text('new question', encoding='utf-8')
     check('verify' not in state()['current'], 'pending question prevents use of final verification')
     pending.rename(pending.with_name('reviewed.md'))
-    tasks.write_text('- [ ] 1.1 sample\n', encoding='utf-8')
+    tasks.write_text(draft, encoding='utf-8')
     check('verify' not in state()['current'], 'changed checkbox invalidates final')
-    tasks.write_text('- [x] 1.1 sample\n', encoding='utf-8')
+    tasks.write_text(draft.replace('[ ]','[x]'), encoding='utf-8')
     test.write_text('drift', encoding='utf-8')
     check(state()['review_mode'] == 'resume-apply' and 'tests' not in state()['current'], 'changed tests')
     test.write_text('updated', encoding='utf-8')

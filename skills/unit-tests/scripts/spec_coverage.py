@@ -62,12 +62,48 @@ def read_openspec(data):
     return scenarios, removed, renamed
 
 
+def read_run(path):
+    """Jest 27 needs the bound, per-suite observations from --suite-evidence."""
+    path = Path(path).absolute()
+    if path.parent.parent.name != "suite-runs":
+        return json.loads(path.read_text(encoding="utf-8"))
+    import importlib.util
+    import hashlib
+    script = Path(__file__).resolve().parents[2] / "qa-apply/scripts/circus27.py"
+    if script.resolve() != script or not re.fullmatch(r"[a-f0-9]{32}", path.parent.name):
+        raise ValueError("Invalid suite evidence path")
+    spec = importlib.util.spec_from_file_location("circus27", script)
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    hashes = {}
+
+    def require(ok, message):
+        if not ok:
+            raise ValueError(message)
+
+    def read(file):
+        require(file.resolve() == file and file.is_file(), "Invalid evidence file")
+        raw = file.read_bytes()
+        hashes[file.name] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw.decode("utf-8"))
+
+    data = read(path)
+    require(path.name in ("unit.json", "integration.json"), "Unknown suite level")
+    for suite in data["testResults"]:
+        prefix = path.name + "." + hashlib.sha256(suite["name"].encode()).hexdigest()
+        adapter.merge(require, suite, read(path.parent / (prefix + ".circus.json")),
+                      read(path.parent / (prefix + ".assertions.json")))
+    expected = dict(level=path.stem, version=1, artifacts=dict(hashes))
+    require(read(path.parent / "measurements.json") == expected, "Jest observations changed")
+    return data
+
+
 def tests_from_jest(data, report, number):
     tests, broken, files = [], [], []
     suites = data.get('testResults')
     if not isinstance(suites, list) or not isinstance(data.get('success'), bool):
         raise ValueError('Нужны testResults и success в ' + report)
-    if not suites or not data['success'] or data.get('wasInterrupted') or any(
+    if not suites or not data['success'] or data.get('wasInterrupted') is not False or any(
             data.get(k) for k in ('numFailedTestSuites', 'numRuntimeErrorTestSuites', 'numFailedTests')):
         broken.append(report)
     for suite in suites:
@@ -83,20 +119,32 @@ def tests_from_jest(data, report, number):
                     and isinstance(title, str) and norm(title)
                     and a.get('status') in ('passed', 'failed', 'pending', 'skipped', 'todo', 'disabled')):
                 raise ValueError('Неполный результат теста в ' + path)
-            if a['status'] == 'failed':
+            if a['status'] != 'passed':
                 broken.append(path)
+            if a['status'] == 'passed' and (type(a.get('invocations')) is not int
+                    or a['invocations'] != 1 or a.get('retryReasons')
+                    or type(a.get('numPassingAsserts')) is not int or a['numPassingAsserts'] <= 0
+                    or a.get('failing') is not False or a.get('failureMessages') or a.get('failureDetails')):
+                broken.append(path + ' (повтор, пустой тест или неполные данные Jest)')
             tests.append(dict(file=path, run=number, ancestors=list(map(norm, ancestors)),
                               title=norm(title), status=a['status'], failing=bool(a.get('failing'))))
-    for k, count in (('numTotalTests', len(tests)), ('numTotalTestSuites', len(suites))):
-        if k in data and data[k] != count:
+    for k, count in (('numTotalTests', len(tests)), ('numTotalTestSuites', len(suites)),
+                     ('numPassedTests', len(tests)), ('numPassedTestSuites', len(suites)),
+                     ('numPendingTests', 0), ('numPendingTestSuites', 0), ('numTodoTests', 0)):
+        if (k in data or k.startswith(('numTotal', 'numPassed'))) and (
+                type(data.get(k)) is not int or data[k] != count):
             broken.append(report + ' (' + k + ')')
     return tests, broken, files
 
 
 def task_rows(path):
+    yield from parse_task_rows(Path(path).read_text(encoding='utf-8').splitlines())
+
+
+def parse_task_rows(lines):
     # Standard headings and one task per line. Never guess a missing level.
     level = capability = None
-    for line in Path(path).read_text(encoding='utf-8').splitlines():
+    for line in lines:
         if line.startswith('## '):
             heading = re.fullmatch(r'##\s+(?:\d+[.)]?\s+)?(Модульные тесты|Интеграционные тесты|unit|integration)(?:\s*:?\s+(.+?))?\s*', line, re.I)
             level = None
@@ -109,7 +157,11 @@ def task_rows(path):
 
 
 def task_problems(path, unique, mapped):
-    rows = list(task_rows(path))
+    yield from task_problems_from_rows(task_rows(path), unique, mapped)
+
+
+def task_problems_from_rows(iterator, unique, mapped):
+    rows = list(iterator)
     used = set()
     for c, r, s in unique:
         matches = []
@@ -170,7 +222,7 @@ def evaluate(argv=None):
     runs = []
     for path in args.jest:
         try:
-            data = json.load(open(path, encoding='utf-8'))
+            data = read_run(path)
         except (OSError, ValueError) as error:
             print(f'Не прочитать входной файл {path}: {error}')
             return 2
@@ -198,6 +250,9 @@ def evaluate(argv=None):
         scenarios.extend(row for row in main_rows if (norm(row[0]), norm(row[1])) not in replaced)
     tests, broken, files = [], [], set()
     for index, (report, data) in enumerate(zip(args.jest, runs)):
+        if args.tasks and Path(report).parent.parent.name == "suite-runs":
+            if Path(report).name != ("integration.json", "unit.json")[index]:
+                raise ValueError("Перепутаны наборы Jest 27")
         run_tests, run_broken, run_files = tests_from_jest(data, report, index)
         tests += run_tests
         broken += run_broken

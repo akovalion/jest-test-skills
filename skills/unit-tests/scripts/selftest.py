@@ -30,7 +30,19 @@ SPEC = {'id': 'pricing/order-discount', 'requirements': [
 
 def jest(*tests):
     return {'success': True, 'testResults': [{'name': '/r/discount.test.ts', 'status': 'passed', 'assertionResults': [
-        {'ancestorTitles': anc, 'title': title, 'status': status} for anc, title, status in tests]}]}
+        {'ancestorTitles': anc, 'title': title, 'status': status, 'failing': False, 'numPassingAsserts': 1, 'invocations': 1} for anc, title, status in tests]}]}
+
+
+def fixture(data):
+    """Populate only the aggregate fields of synthetic Jest output."""
+    if not isinstance(data, dict) or not isinstance(data.get('testResults'), list):
+        return data
+    suites = data['testResults']
+    cases = [case for s in suites for case in s.get('assertionResults', [])]
+    return dict({'wasInterrupted':False, 'numTotalTests':len(cases),
+                 'numPassedTests':sum(c.get('status') == 'passed' for c in cases),
+                 'numTotalTestSuites':len(suites),
+                 'numPassedTestSuites':sum(s.get('status') == 'passed' for s in suites)}, **data)
 
 
 def run(openspec, jest_data):
@@ -40,7 +52,7 @@ def run(openspec, jest_data):
         if isinstance(jest_data, str):
             open(b, 'w').write(jest_data)
         else:
-            json.dump(jest_data, open(b, 'w', encoding='utf-8'), ensure_ascii=False)
+            json.dump(fixture(jest_data), open(b, 'w', encoding='utf-8'), ensure_ascii=False)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = sc.main(['--openspec', a, '--jest', b])
@@ -112,7 +124,7 @@ code, out = run(SPEC, jest((['discount', REQ], 'Сумма ровно на по�
 check('тест без describe возможности - код 1 и подсказка', code == 1 and 'не под describe возможности' in out)
 
 code, out = run(SPEC, {'success': True, 'testResults': [
-    {'name': '/r/ok.test.ts', 'status': 'passed', 'assertionResults': [{'ancestorTitles': [CAP, REQ], 'title': 'Сумма ровно на пороге', 'status': 'passed'}]},
+    {'name': '/r/ok.test.ts', 'status': 'passed', 'assertionResults': [{'ancestorTitles': [CAP, REQ], 'title': 'Сумма ровно на пороге', 'status': 'passed', 'failing': False, 'numPassingAsserts': 1, 'invocations': 1}]},
     {'name': '/r/broken.test.ts', 'status': 'failed', 'message': 'SyntaxError', 'assertionResults': []}]})
 check('файл тестов, который не запустился, - код 1 и имя файла', code == 1 and 'не запустились' in out and 'broken.test.ts' in out)
 
@@ -162,7 +174,7 @@ def run_many(openspec, *jest_runs, tasks=None, bases=()):
             if isinstance(data, str):
                 open(p, 'w').write(data)
             else:
-                json.dump(data, open(p, 'w', encoding='utf-8'), ensure_ascii=False)
+                json.dump(fixture(data), open(p, 'w', encoding='utf-8'), ensure_ascii=False)
             argv += ['--jest', p]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -172,13 +184,13 @@ def run_many(openspec, *jest_runs, tasks=None, bases=()):
 
 unit_run = jest(([CAP, REQ], 'Сумма ровно на пороге', 'passed'))
 int_run = {'success': True, 'testResults': [{'name': '/r/test/integration/orders.int.test.ts', 'status': 'passed', 'assertionResults': [
-    {'ancestorTitles': [CAP, REQ], 'title': 'Сумма на копейку меньше порога', 'status': 'passed'}]}]}
+    {'ancestorTitles': [CAP, REQ], 'title': 'Сумма на копейку меньше порога', 'status': 'passed', 'failing': False, 'numPassingAsserts': 1, 'invocations': 1}]}]}
 code, out = run_many(CHANGE, unit_run, int_run)
 check('модульный и интеграционный прогоны вместе закрывают изменение - код 0', code == 0 and 'Покрытие сценариев полное' in out)
 
 int_failed = {'success': True, 'testResults': [{'name': '/r/test/integration/orders.int.test.ts', 'status': 'passed', 'assertionResults': [
     {'ancestorTitles': [CAP, REQ], 'title': 'Сумма ровно на пороге', 'status': 'failed'},
-    {'ancestorTitles': [CAP, REQ], 'title': 'Сумма на копейку меньше порога', 'status': 'passed'}]}]}
+    {'ancestorTitles': [CAP, REQ], 'title': 'Сумма на копейку меньше порога', 'status': 'passed', 'failing': False, 'numPassingAsserts': 1, 'invocations': 1}]}]}
 code, out = run_many(CHANGE, unit_run, int_failed)
 check('сценарий прошёл в одном прогоне и упал в другом - упавший', code == 1 and 'ровно на пороге' in out.split('Сценарии с упавшим тестом:')[1].split('Покрыто')[0])
 

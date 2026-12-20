@@ -36,6 +36,14 @@ def local(path):
     return path
 
 
+def helper(name):
+    script = local(source.parents[2] / name)
+    spec = importlib.util.spec_from_file_location(script.stem, script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def reports(task):
     last, chain = 0, {}
     if task.exists():
@@ -59,6 +67,10 @@ def reports(task):
                 if verdict not in VERDICTS[role] or not any(line.strip() for line in f):
                     raise ValueError('Incomplete report: ' + row['path'])
                 row['result'] = verdict
+            if role in ('plan', 'tests') and 'qa-proof: ' in Path(row['path']).read_text(encoding='utf-8'):
+                proof = helper('test-review/scripts/review_scope.py').receipt(Path(row['path']))
+                if not proof or proof['result'] != verdict:
+                    raise ValueError('Damaged review receipt')
     return last, chain
 
 
@@ -123,8 +135,25 @@ def inspect(root, change=None):
         if role == 'begin' and (row['files'] != chain['plan']['files']
                                 or chain['plan']['result'] != 'ok'):
             break
-        if role == 'verify' and row['result'] == 'final' and base['questions']['block_archive']:
-            break
+        if role == 'verify' and row['result'] == 'final':
+            if (base['questions']['block_archive'] or chain['apply']['result'] != 'done'
+                    or chain['tests']['result'] != 'ok'):
+                break
+            gate = helper('unit-tests/scripts/coverage_gate.py').check(base, inventory)
+            claims = [line for line in Path(row['path']).read_text(encoding='utf-8').splitlines()
+                      if line.startswith('coverage-receipt:')]
+            if gate['status'] != 'ok' or claims != ['coverage-receipt: ' + gate['receipt']]:
+                base['coverage'] = gate['status'] if gate['status'] != 'ok' else 'stale-receipt'
+                break
+            try:
+                evidence = helper('unit-tests/scripts/verify_evidence.py')
+                check = dict(base, reports=chain, files_id=fid, plan_id=pid, state_id=sid, current=current)
+                if not evidence.current(check, Path(row['path']).read_text(encoding='utf-8')):
+                    base['evidence'] = 'stale'
+                    break
+            except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError, RuntimeError, OverflowError):
+                base['evidence'] = 'unverified'
+                break
         current.append(role)
     # A previous review may have been readable but not demonstrably independent.
     # A request to recheck only narrows the work allowed by existing evidence.

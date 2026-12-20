@@ -27,13 +27,16 @@ spec.loader.exec_module(preflight)
 NAMES = preflight.NAMES
 REFERENCES = {
     "qa-explore": "flow quality",
+    "qa-apply": "batch",
     "integration-tests": "assessment backend frontend implementation network postgres quick-routes recon review setup",
     "unit-tests": ("assessment audit design examples implementation module mutation new-setup "
                    "openspec openspec-checks patterns quick-routes recon review standard"),
 }
 SCRIPTS = {
     "qa-explore": "handoff plan_check preflight questions selftest",
-    "unit-tests": "mutation_check selftest spec_coverage",
+    "unit-tests": "mutation_check selftest spec_coverage coverage_gate verify_evidence",
+    "qa-apply": "mutation_runner mutation_io circus27",
+    "test-review": "review_scope",
 }
 
 
@@ -85,6 +88,8 @@ def plan():
         required = {Path("SKILL.md")}
         required.update(Path("references", f"{f}.md") for f in REFERENCES.get(name, "").split())
         required.update(Path("scripts", f"{f}.py") for f in SCRIPTS.get(name, "").split())
+        if name == "qa-apply":
+            required.update(Path("scripts", f) for f in ("assertions27.cjs", "circus27.cjs"))
         if name == "qa-explore" and PROFILE in expected[name]:
             required.add(PROFILE)
         mismatch = required.symmetric_difference(expected[name])
