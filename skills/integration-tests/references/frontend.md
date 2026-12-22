@@ -1,6 +1,6 @@
 # Интеграционные тесты экрана (React + Testing Library + MSW)
 
-Пример раздела 3 проверен прогоном в этом виде: React 19.3, Testing Library 16.3 с jest-dom 8.0, user-event 14.6, MSW 3.0.8, `jest-fixed-jsdom` 0.0.11, Jest 30.5.2; мутации «у ошибки нет `role="alert"`» и «повтор не загружает заново» ловятся. Окружение - `network.md`, раздел 3; файлы и имена - `standard.md` скилла unit-tests.
+Пример для MSW 3, Testing Library с jest-dom и user-event. Сверь стек с проектом по `network.md`, раздел 3. Имена и размещение файлов смотри в `standard.md` скилла unit-tests.
 
 ## 1. Что такое тест экрана
 
@@ -16,6 +16,8 @@
 
 ## 3. MSW на экране
 
+В учебном контракте заказ 7 стоит 900 ₽, заказ 8 стоит 450 ₽. При ошибке 500 экран показывает «Не удалось загрузить заказ» и кнопку повтора. После успешного повтора сообщение исчезает. Используй значения и поведение из требований модуля.
+
 ```tsx
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -24,7 +26,10 @@ import { http, HttpResponse } from 'msw/http';
 import { HttpNetworkFrame } from 'msw/experimental';
 import { OrderSummary } from '../../../src/screens/OrderSummary';
 
-const server = setupServer(http.get('/api/orders/:id', ({ params }) => HttpResponse.json({ id: Number(params.id), total: 900 })));
+const server = setupServer(
+  http.get('/api/orders/7', () => HttpResponse.json({ id: 7, total: 900 })),
+  http.get('/api/orders/8', () => HttpResponse.json({ id: 8, total: 450 })),
+);
 const unhandled: string[] = [];
 beforeAll(() => server.listen({
   onUnhandledFrame({ frame }) {
@@ -41,25 +46,31 @@ afterEach(() => {
 afterAll(() => server.close());
 
 describe('OrderSummary', () => {
-  it('показывает итог заказа', async () => {
-    render(<OrderSummary orderId={7} />);
+  it.each([
+    { orderId: 7, expected: 'Итого: 900 ₽' },
+    { orderId: 8, expected: 'Итого: 450 ₽' },
+  ])('показывает итог заказа $orderId', async ({ orderId, expected }) => {
+    render(<OrderSummary orderId={orderId} />);
 
-    expect(await screen.findByText('Итого: 900 ₽')).toBeInTheDocument();
+    expect(await screen.findByText(expected)).toBeInTheDocument();
   });
 
   it('показывает ошибку и загружает заказ после повтора', async () => {
     const user = userEvent.setup();
-    server.use(http.get('/api/orders/:id', () => new HttpResponse(null, { status: 500 }), { once: true }));
+    server.use(http.get('/api/orders/7', () => HttpResponse.json({ id: 7, total: 900 }, { status: 500 }), { once: true }));
     render(<OrderSummary orderId={7} />);
 
-    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^Не удалось загрузить заказ$/);
+    expect(screen.queryByText('Итого: 900 ₽')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Повторить' }));
 
     expect(await screen.findByText('Итого: 900 ₽')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
 ```
 
+- Для 500 в примере допустимо тело успешного ответа. Так игнорирование статуса приведёт к ошибке теста. Если контракт требует отдельное тело, подставь точный формат ошибки и отдельно проверь поведение при неверном JSON.
 - Незамоканный запрос валит тест в `afterEach`: экран, получивший сетевую ошибку вместо ответа, покажет то же сообщение, что и при 500, и тест ошибки пройдёт зелёным при опечатке в адресе хендлера.
 - MSW 2: стратегия `onUnhandledRequest(request, print)` с той же записью и `print.error()`, `http` и `HttpResponse` - из `msw` (`network.md`, раздел 1). Опция чужой мажорной версии молча игнорируется - версию брать из `node_modules/msw/package.json`. Загрузка MSW в Jest - `network.md`, раздел 2.
 - Хендлеры счастливого пути - в общем файле (`test/msw/handlers`), ошибки и пустые ответы - `server.use` в тесте; `{ once: true }` - только первый запрос, повтор получает обычный ответ.

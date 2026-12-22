@@ -41,8 +41,11 @@ def candidates(raw):
         yield "start"
     if SKILL_PATH.search(line):
         yield "path"
-    for part in re.split(r"[;!?]|\.\s+", line):
-        if NEG.search(part):
+    for part in re.split(r"[;!?]|\.\s+|,\s*(?:а|но|but)\s+", line):
+        # A qualifier such as "без дополнительных вопросов" after a positive
+        # directive must not turn it into a prohibition.
+        part = NEG.split(part, maxsplit=1)[0].strip()
+        if not part:
             continue
         if START.search(part) or OLD_FIRST.search(part):
             if "qa-explore" not in part and "qa-apply" not in part and "внутри apply" not in part:

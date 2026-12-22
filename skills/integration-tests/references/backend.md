@@ -1,6 +1,6 @@
 # Интеграционные тесты API (Node.js)
 
-Примеры - Express 5, `pg`, MSW 3, Jest 30. Разделы 1-10 проверены прогоном (три воркера параллельно и `--randomize`); раздел 11 - на Express 5.3, MSW 3.0.8, Jest 30.5.2, ts-jest 29.4.15, TypeScript 5.9. Фреймворк (Express, Fastify, NestJS) и доступ к данным - как в репозитории, приёмы те же. Разделы 1-10 написаны для режима «настоящая БД»; режим «подменённая» - раздел 11: запросы и проверки те же, меняется слой данных. Оформление файлов и имён - `standard.md` скилла unit-tests.
+Примеры для Express 5, `pg`, MSW 3 и Jest 30. Фреймворк (Express, Fastify, NestJS) и доступ к данным - как в репозитории, приёмы те же. Разделы 1-10 написаны для режима «настоящая БД»; режим «подменённая» - раздел 11: запросы и проверки те же, меняется слой данных. Оформление файлов и имён - `standard.md` скилла unit-tests.
 
 ## 1. Приложение в процессе теста
 
@@ -62,8 +62,13 @@ it('отвечает 404 на чужой заказ', async () => {
   const owner = await createUser(app.pool);
   const other = await createUser(app.pool);
   const created = await post(owner, { amount: 100 });
-  expect(created.status).toBe(201); // иначе GET /orders/undefined вернёт 404 и тест пройдёт вхолостую
-  const { id } = await created.json();
+  const body = await created.json();
+  expect({ status: created.status, body }).toEqual({ status: 201, body: { id: expect.any(Number), total: 100, tax: 20 } });
+  const { id } = body;
+  expect(Number.isSafeInteger(id)).toBe(true);
+  expect(id).toBeGreaterThan(0);
+  const own = await fetch(`${app.url}/orders/${id}`, { headers: { authorization: `Bearer ${owner.token}` } });
+  expect({ status: own.status, body: await own.json() }).toEqual({ status: 200, body: { id, total: 100, tax: 20 } });
 
   const res = await fetch(`${app.url}/orders/${id}`, { headers: { authorization: `Bearer ${other.token}` } });
 
@@ -71,7 +76,7 @@ it('отвечает 404 на чужой заказ', async () => {
 });
 ```
 
-Мутация `WHERE id = $1 AND user_id = $2` → `OR` (в режиме «подменённая» - проверки владельца в сервисе) роняет этот тест - он действительно стережёт доступ.
+В примере договор задаёт положительный целочисленный ID и налог 20%. Сначала докажи существование заказа и чтение владельцем. Затем проверь, что при временном снятии проверки владельца именно проверка чужого доступа падает.
 
 ## 4. Данные теста
 
@@ -108,7 +113,7 @@ it('сохраняет заказ со скидкой и налогом на с�
   const body = await res.json();
   expect({ status: res.status, body }).toEqual({ status: 201, body: { id: expect.any(Number), total: 900, tax: 180 } });
   const read = await fetch(`${app.url}/orders/${body.id}`, { headers: { authorization: `Bearer ${user.token}` } });
-  expect(await read.json()).toEqual({ id: body.id, total: 900, tax: 180 });
+  expect({ status: read.status, body: await read.json() }).toEqual({ status: 200, body: { id: body.id, total: 900, tax: 180 } });
   const events = await app.pool.query('SELECT type FROM order_events WHERE order_id = $1', [body.id]);
   expect(events.rows).toEqual([{ type: 'created' }]);
 });
@@ -218,7 +223,7 @@ it('отвечает 409 и не создаёт дубль на повтор с 
 
 ## 11. Режим «подменённая БД»
 
-Приложение поднимается так же (раздел 1), запросы и проверки те же (разделы 2-8). Меняется только слой данных: вместо пула и SQL - фейк репозиториев в памяти. Примеры раздела проверены прогоном: оба варианта подмены, тесты разделов 3-7 на фейке, мутации проверки владельца, валидации, таймаута и ошибки фейка на дубль ловятся.
+Приложение поднимается так же (раздел 1), запросы и проверки те же (разделы 2-8). Меняется только слой данных: вместо пула и SQL - фейк репозиториев в памяти. В примере для копирования данных применяется `structuredClone`. В среде без этой функции выбери штатную глубокую копию с сохранением типов.
 
 - **Как в репозитории.** Интеграционные тесты уже подменяют БД (`jest.mock` репозиториев, мок клиента ORM, pg-mem) - тем же способом и теми же хелперами.
 - **Своего способа нет - фейк через фабрику приложения.** Фейк реализует интерфейс настоящего репозитория и хранит записи в `Map`; новый экземпляр - на каждый тест. Фейки - в `test/fakes/`.
@@ -229,16 +234,22 @@ export class InMemoryOrdersRepo implements OrdersRepo {
   readonly rows = new Map<number, Order>();
   private seq = 0;
 
+  reset(): void {
+    this.rows.clear();
+    this.seq = 0;
+  }
+
   async create(input: NewOrder): Promise<Order> {
     const duplicate = [...this.rows.values()].some((o) => input.idempotencyKey && o.idempotencyKey === input.idempotencyKey);
     if (duplicate) throw new DuplicateKeyError('idempotency_key'); // та же ошибка, что настоящий репозиторий бросает на UNIQUE
-    const order: Order = { id: ++this.seq, ...input };
+    const order: Order = { ...structuredClone(input), id: ++this.seq };
     this.rows.set(order.id, order);
-    return order;
+    return structuredClone(order);
   }
 
   async findById(id: number): Promise<Order | undefined> {
-    return this.rows.get(id);
+    const order = this.rows.get(id);
+    return order === undefined ? undefined : structuredClone(order);
   }
 }
 ```
@@ -253,6 +264,8 @@ export async function startApp() {
 }
 ```
 
+Проверь, что правка вложенного поля у входа или результата create/findById не меняет сохранённый заказ. Экземпляр на тест предпочтителен. Для общего экземпляра со сбросом заверши фоновые операции перед сбросом, сбрасывай все фейки и запрети `test.concurrent` на этом состоянии.
+
 - **Фабрика приложения не принимает репозитории** (модули импортируют их напрямую) - предложить пользователю минимальную правку: репозитории параметром фабрики. До согласия - `jest.mock` модуля репозитория с фейком; экземпляр тогда один на файл, очищать в `beforeEach`:
 
 ```ts
@@ -262,7 +275,7 @@ jest.mock('../../../src/repositories/orders', () => {
 });
 
 const fake = ordersRepo as unknown as InMemoryOrdersRepo; // import { ordersRepo } из того же модуля, import type { InMemoryOrdersRepo }
-beforeEach(() => fake.rows.clear());
+beforeEach(() => fake.reset());
 ```
 
 - **Данные теста** - фабрики `create<Сущность>(repos, overrides)` пишут в фейк; поля, от которых зависит проверка, - в самом тесте.

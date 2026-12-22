@@ -46,6 +46,18 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertFalse(self.backups.exists())
 
+    def test_all_entry_points_require_manual_invocation(self):
+        self.assertEqual(len(installer.NAMES), 9)
+        for name in installer.NAMES:
+            path = self.src / name / "SKILL.md"
+            original = path.read_text()
+            with self.subTest(name=name):
+                path.write_text(original.replace("disable-model-invocation: true", "disable-model-invocation: false"))
+                with self.assertRaisesRegex(ValueError, "/skills"):
+                    self.cli("--apply")
+                path.write_text(original)
+        self.assertFalse(self.target.exists())
+
     def test_upgrade_preserves_old_and_unrelated_skills(self):
         self.legacy()
         old = self.target / "unit-tests" / "old.md"

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 import sys
 
+sys.dont_write_bytecode = True
+
 
 def require(condition, message):
     if not condition:
@@ -17,7 +19,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_stage(data, file, targets, red, strict=True):
+def check_stage(data, file, targets, red, strict=True, *, individual=False):
     """Check all targets and no other executed tests in a single Jest report."""
     expected = {target['name']: target for target in targets}
     count = len(expected)
@@ -71,6 +73,22 @@ def check_stage(data, file, targets, red, strict=True):
                 'Нет однозначной причины падения. Проверь вручную')
         result = details[0].get('matcherResult') or {}
         matcher = result.get('name')
+        # Jest 27/30 can omit the name of a spy matcher. A generic assertion or stack
+        # alone is never sufficient. Keep the pass flag and exact source frame checks.
+        if strict:
+            wanted = expected[name]['matcher']
+            message = messages[0].removeprefix('Error: ')
+            if wanted == 'toHaveBeenCalledTimes':
+                counts = re.match(
+                    r'expect\((?:jest\.fn\(\)|[^()\r\n]+)\)\.toHaveBeenCalledTimes\(expected\)\r?\n\r?\n'
+                    r'Expected number of calls: (0|[1-9]\d*)\r?\nReceived number of calls: (0|[1-9]\d*)(?=\r?\n|$)',
+                    message)
+                require(matcher in (None, wanted) and counts and counts[1] != counts[2] and
+                        ('message' not in result or result['message'] == counts[0]),
+                        'Нет однозначного расхождения числа вызовов')
+                matcher = wanted
+            elif not matcher and individual and re.match(r'expect\([^\n]*?\)\.(?:not\.)?' + re.escape(wanted) + r'\(', message):
+                matcher = wanted
         require(matcher and result.get('pass') is False, 'Не подтверждено падение ожидания Jest')
         if strict:
             target = expected[name]
@@ -109,10 +127,11 @@ def inspect(args):
         if getattr(args, "supplement", None):
             data = args.supplement(path, data)
         ts = data.get('startTime')
-        require(isinstance(ts, (int, float)) and ts > 0, 'Нет времени начала прогона')
+        require(type(ts) in (int, float) and ts > 0 and ts >= getattr(args, 'since', 0),
+                'Нет времени начала прогона или результат устарел')
         started.append(ts)
         red = index == 1
-        matches = check_stage(data, args.file, targets, red, strict)
+        matches = check_stage(data, args.file, targets, red, strict, individual=getattr(args, 'individual', False))
         if strict:
             positions.append({a['fullName']: a['location'] for a in data['testResults'][0]['assertionResults']
                               if a['fullName'] in matches})

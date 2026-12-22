@@ -8,18 +8,33 @@ import re
 import argparse
 import sys
 
+sys.dont_write_bytecode = True
+
+
+class CoverageError(ValueError):
+    def __init__(self, status, reason=None):
+        self.status = status
+        super().__init__("Coverage not confirmed (" + status + "). " +
+                         (reason or "Check measured metrics against the reviewed goals"))
+
 
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
 
 
+if "handoff" not in globals():  # Direct CLI or standalone import outside handoff.helper().
+    source = Path(__file__).resolve().parents[2] / "qa-explore/scripts/handoff.py"
+    if source.resolve() != source or not source.is_file():
+        raise ValueError("Unexpected handoff path")
+    spec = importlib.util.spec_from_file_location("handoff", source)
+    handoff = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(handoff)
+    handoff._self = handoff
+
+
 def dependency(path):
-    require(path.resolve() == path and path.is_file(), "Unexpected script link")
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    result = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(result)
-    return result
+    return handoff.helper(path.relative_to(HERE.parents[2]))
 
 
 def digest(value):
@@ -37,9 +52,9 @@ def unique(items):
 
 
 HERE = Path(__file__).resolve()
-handoff = dependency(HERE.parents[2] / "qa-explore/scripts/handoff.py")
 pc = handoff.pc
 coverage = dependency(HERE.with_name("spec_coverage.py"))
+gate = dependency(HERE.with_name("coverage_gate.py"))
 LEVELS = ("integration", "unit")  # Same order as spec_coverage --tasks.
 ERRORS = (OSError, KeyError, IndexError, AttributeError, TypeError, RuntimeError, OverflowError)
 
@@ -143,42 +158,7 @@ def _check_root(data, root):
 
 
 def _source(path, main):
-    """Read the supported OpenSpec headings, retaining bodies as well as names."""
-    records, renames = {}, []
-    section = req = scenario = fence = None
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        fenced = bool(fence)
-        if fence:
-            if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
-                fence = None
-        elif opening := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
-            fence = opening[1]
-            fenced = True
-        if not fenced and line.startswith("## "):
-            heading = line[3:].strip()
-            section = "MAIN" if main and heading == "Requirements" else None
-            match = re.fullmatch(r"(ADDED|MODIFIED|REMOVED|RENAMED) Requirements", heading)
-            if not main and match:
-                section = match[1]
-            req = scenario = None
-        elif not fenced and section == "RENAMED":
-            match = re.fullmatch(r"\s*[-*+]?\s*(?:\*\*)?(FROM|TO):(?:\*\*)?\s*`?(?:### Requirement: )?([^`]+)`?\s*", line)
-            if match:
-                renames.append((match[1], coverage.norm(match[2])))
-        elif not fenced and section and line.startswith("### Requirement: "):
-            key = section, coverage.norm(line[17:])
-            require(key not in records, "Duplicate requirement in source")
-            req = records[key] = ([], {})
-            scenario = None
-        elif not fenced and req and line.startswith("#### Scenario: "):
-            name = coverage.norm(line[15:])
-            require(name not in req[1], "Duplicate scenario in source")
-            scenario = req[1][name] = []
-        elif scenario is not None:
-            scenario.append(line)
-        elif req and not fenced and line.strip():
-            req[0].append(line.strip())
-    return records, renames
+    return pc.parse_source(path.read_text(encoding="utf-8-sig"), main)
 
 
 def _compare(path, entries, main=False):
@@ -267,11 +247,7 @@ def _jest(data, number, root, inventory, seen, modified):
         seen.add(ident)
         require(info.st_mtime_ns <= modified, "Jest report predates its test file")
         for case in suite["assertionResults"]:
-            require(case["status"] == "passed" and case.get("failing") is False
-                    and not case.get("failureMessages") and not case.get("failureDetails")
-                    and not case.get("retryReasons") and type(case.get("invocations")) is int
-                    and case["invocations"] == 1 and type(case.get("numPassingAsserts")) is int
-                    and case["numPassingAsserts"] > 0, "Skipped, retried or unsupported Jest test")
+            gate.check_assertion(case)
     return tests, len(files)
 
 
@@ -324,31 +300,32 @@ def _match(rows, keys, retired, tests, root):
                     for level, cap, body in rows), "Task must cite the exact suite path under M")
 
 
-def _verify(state, paths):
+def _verify(state, paths, inventory=None, *, bindings=None):
     task, root = local(Path(state["task"])), local(Path(state["module"]))
     folder = local(Path(state["directory"]))
     require(folder == root / pc.scope(state["change"]) and task != root and root not in task.parents
             and task not in root.parents, "Expected a separate task directory")
-    require(isinstance(paths, dict) and set(paths) == {"openspec", "validation", *LEVELS, "base_spec"}
-            and isinstance(paths["base_spec"], list), "Expected OpenSpec, validation, Jest and base_spec paths")
+    require(isinstance(paths, dict) and set(paths) == {"openspec", "validation", *LEVELS, "base_spec", "lists", "coverage_dir"}
+            and isinstance(paths["base_spec"], list) and isinstance(paths["lists"], list) and len(paths["lists"]) == 2,
+            "Expected OpenSpec, validation, both suites, --lists INT UNIT and a coverage directory")
     paths = dict(paths, base_spec=list(paths["base_spec"]))
     hashes = {}
-    inventory = pc.inventory(root)["files"]
+    if inventory is None:
+        inventory = pc.inventory(root, contracts=False)["files"]
     tasks = folder / "tasks.md"
     # Apply can tick tasks after running Jest. Compare source mtimes, never checkbox dates,
     # to the test results. Validation, in contrast, must cover the completed change.
     prefix = pc.scope(state["change"])
     if "state_id" in state:
-        plan_id = pc.plan_id(root, state["change"])
+        plan_id = pc.plan_id(root, state["change"], inventory)
         files_id = handoff.fingerprint([str(root), {p: d for p, d in inventory.items()
                                                         if not p.startswith(prefix)}])
         state_id = handoff.fingerprint([plan_id, files_id, inventory[prefix + "tasks.md"]])
         require(state_id == state["state_id"], "Stale module handoff")
     code_time = spec_time = 0
     for path in inventory:
-        if path.startswith((prefix, "openspec/specs/")) or path in ("openspec/config.yaml", "openspec/config.yml"):
-            if path != prefix + "tasks.md":
-                spec_time = max(spec_time, (root / path).stat().st_mtime_ns)
+        if handoff.spec_input(path, prefix):
+            spec_time = max(spec_time, (root / path).stat().st_mtime_ns)
         elif not path.startswith("openspec/"):
             # A transform, setup or fixture can use any extension. Keep inventory's
             # dependency/cache/secret exclusions and inspect links without following them.
@@ -374,7 +351,7 @@ def _verify(state, paths):
     result = state.get("reports", {}).get("verify", {}).get("result")
     counts = dict(scenarios=len(keys))
     rows = _task_rows(tasks)
-    seen, tests = set(), []
+    seen, tests, suite_names = set(), [], {}
     for number, level in enumerate(LEVELS):
         name = paths[level]
         if name is None:
@@ -400,69 +377,152 @@ def _verify(state, paths):
                 require(stamp == dict(version=1, level=level, artifacts=expected),
                         "Jest report and observations refer to different runs")
             modified = (task / name).stat().st_mtime_ns
-            require(modified >= code_time and ("startTime" not in data or
-                    type(data["startTime"]) is int and data["startTime"] >= code_time // 1000000),
-                    "Jest result predates module inputs")
+            require(modified >= code_time, "Jest result predates module inputs")
+            gate.check_report(data, code_time, modified)
             batch, suites = _jest(data, number, root, inventory, seen, modified)
+            suite_names[level] = {
+                suite["name"]: sorted(case["fullName"] for case in suite["assertionResults"])
+                for suite in data["testResults"]
+            }
         counts[level], counts[level + "_suites"] = len(batch), suites
         tests.extend(batch)
     suites = {Path(test["file"]).relative_to(root).as_posix() for test in tests}
     require(all(p in suites for p in inventory if not p.startswith("openspec/")
                 and re.search(r"\.(?:test|spec)\.[mc]?[jt]sx?$", p)), "Unaccounted test file in module")
     _match(rows, keys, retired, tests, root)
-    gate = dependency(Path(__file__).resolve().parents[2] / "unit-tests/scripts/coverage_gate.py")
-    metrics = gate.check(state, inventory)
-    require(result != "final" or metrics["status"] == "ok",
-            "Coverage not confirmed. Check coverage_gate.py and record limitations before discussion")
+    if result == "final":
+        # Hash the actual two lists in T, then reconcile ALL suite paths (including custom Jest patterns).
+        for name in paths["lists"]:
+            _load(task, name, hashes, list)
+        selection = gate.lists(root, inventory, [task / name for name in paths["lists"]], state,
+                               bindings=bindings)
+        if "proof" in selection:
+            name, value = selection["proof"]
+            require(name not in hashes, "Overlapping --listTests evidence")
+            hashes[name] = value
+        require(selection["status"] == "ok" and all(
+            set(selection["files"][level]) == set(suite_names[level]) for level in LEVELS),
+            "Jest reports do not match --listTests by level. Check omitted, extra or overlapping suites.")
+    metrics = gate.check(dict(state, coverage_dir=paths["coverage_dir"]), inventory,
+                         suites=suite_names if result == "final" else None)
+    if result == "final" and metrics["status"] != "ok":
+        raise CoverageError(metrics["status"], metrics.get("reason"))
     require(not hashes.keys() & metrics["artifacts"].keys(), "Overlapping coverage and test evidence")
     hashes.update(metrics["artifacts"])
-    require(inventory == pc.inventory(root)["files"]
+    require(inventory == pc.inventory(root, contracts=False)["files"]
             and all(pc.digest(local(task / p)) == h for p, h in hashes.items()),
             "Inputs changed while verifying evidence")
     return dict(version=1, owner=state["state_id"], module_hash=digest(inventory), artifacts=hashes,
                 paths=paths, counts=counts, verdict=result, coverage=metrics)
 
 
-def verify(state, paths):
+def verify(state, paths, inventory=None, *, bindings=None):
     """Return local evidence only. This cannot authenticate CLI execution or test semantics."""
     try:
-        return _verify(state, paths)
+        return _verify(state, paths, inventory, bindings=bindings)
     except ERRORS as exc:
         raise ValueError("Unreadable or malformed Verify evidence") from exc
 
 
-def claim(state, paths):
+def _claim(state, paths, *, inventory=None):
     """Bind the final manual report to a current two-level review and all local artifacts."""
     require("tests" in state["current"] and state["reports"]["tests"]["result"] == "ok"
             and state["reports"]["apply"]["result"] == "done" and not state["questions"]["block_archive"],
             "An independently reviewed complete Apply is required")
+    if inventory is None:
+        inventory = pc.inventory(Path(state["module"]), contracts=False)["files"]
+    require(state["reports"]["begin"].get("verified_start"), "Unverified or missing initial snapshot")
     ticks = list(pc.TICK.finditer(local(Path(state["directory"]) / "tasks.md").read_bytes()))
     require(ticks and all(t[2] != b" " for t in ticks), "Open or missing tasks")
-    reports = {key:pc.digest(local(Path(state["reports"][key]["path"])))
-               for key in ("plan", "begin", "apply", "tests")}
-    mutation = dependency(HERE.parents[2] / "qa-apply/scripts/mutation_io.py")
-    mutation.delivery(state)
-    data = verify(dict(state, reports=dict(state["reports"], verify=dict(result="final"))), paths)
-    return dict(paths=paths, proof=digest([reports, data]))
+    sources = {key: Path(state["reports"][key]["path"]) for key in ("plan", "begin", "apply", "tests")}
+    reports = {key: pc.digest(local(path)) for key, path in sources.items()}
+    review = dependency(HERE.parents[2] / "test-review/scripts/review_scope.py")
+    task = local(Path(state["task"]))
+    plan = review.receipt(sources["plan"])
+    tests = review.receipt(sources["tests"])
+    require(plan and plan.get("plan_valid") and plan.get("result") == "ok" and not plan.get("open"),
+            "Review the current plan with a verified receipt")
+    require(plan.get("coverage") == "defined", "Missing agreed coverage targets. Only discussion is available")
+    require(tests and tests.get("result") == "ok" and tests.get("verified") and not tests.get("open")
+            and tests.get("delivery") == reports["apply"]
+            and tests.get("evidence_mode") in ("batch", "manual-review-required", "mixed"),
+            "Review the current Apply with a verified receipt")
+    for role in ("plan", "begin"):
+        require(tests["fixed"].get("/T/" + sources[role].name) == reports[role],
+                "Reviewed plan or start changed")
+    inputs = review.inputs_for(task)
+    require(review.reviewed_inputs(plan) == review.reviewed_inputs(tests) == inputs,
+            "External review input changed")
+    snapshot = task / ("before-" + sources["begin"].stem + ".json")
+    body, sep, token = local(sources["begin"]).read_text(encoding="utf-8").rstrip("\n").rpartition("\nbegin-proof: ")
+    require(sep and token == handoff.start_proof(sources["begin"], body, reports["plan"], snapshot),
+            "Initial snapshot or approval changed")
+    runner = dependency(HERE.parents[2] / "qa-apply/scripts/mutation_runner.py")
+    require("mutations.md" in tests["journals"]
+            and review.journals_for(task) == tests["journals"], "Review the changed or incomplete mutation journal")
+    bindings = {}
+    mutations = runner.verified_targets(state, strict=True, files=inventory, bindings=bindings)
+    require(mutations == tests.get("mutations") and mutations["mode"] == tests["evidence_mode"],
+            "Evidence no longer matches the independent review")
+    data = verify(dict(state, reports=dict(state["reports"], verify=dict(result="final"))), paths, inventory,
+                  bindings=dict(bindings, io=runner.io, inputs=inputs))
+    delivery = bindings["apply_body"]
+    cached, checksum = handoff.show_reference(delivery)
+    if cached == paths["openspec"]:
+        require(data["artifacts"].get(cached) == checksum,
+                "OpenSpec JSON changed after Apply. Supply fresh output at a new path in T.")
+    declared = review.run_paths(delivery)
+    require(all(paths.get(k) == v for k, v in declared.items()) and tests.get("runs")
+            and all(data["artifacts"].get(p) == h for p, h in tests["runs"].items()),
+            "Run evidence changed since independent review. Restore it or review the updated results.")
+    require(all(pc.digest(local(path)) == reports[key] for key, path in sources.items())
+            and review.journals_for(task) == tests["journals"] and review.inputs_for(task) == inputs
+            and token == handoff.start_proof(sources["begin"], body, reports["plan"], snapshot),
+            "Reports changed while verifying evidence")
+    return dict(paths=paths, proof=digest([reports, data])), data["coverage"]["receipt"]
+
+
+def claim(state, paths):
+    return _claim(state, paths)[0]
+
+
+def final_issue(state, body, *, inventory=None):
+    lines = body.splitlines()
+    claims = [line for line in lines if line.startswith("verify-evidence:")]
+    require(len(claims) == 1 and claims[0].startswith("verify-evidence: "), "Missing or duplicate final evidence")
+    token = json.loads(claims[0][17:], object_pairs_hook=unique)
+    try:
+        expected, receipt = _claim(state, token["paths"], inventory=inventory)
+    except CoverageError as error:
+        return dict(coverage=error.status)
+    # Compare both lines against a single fresh measurement, never a saved receipt.
+    receipts = [line for line in lines if line.startswith("coverage-receipt:")]
+    if receipts != ["coverage-receipt: " + receipt]:
+        return dict(coverage="stale-receipt")
+    return {} if token == expected else dict(evidence="stale")
 
 
 def current(state, body):
-    claims = [line[17:] for line in body.splitlines() if line.startswith("verify-evidence: ")]
-    require(len(claims) == 1, "Missing final evidence")
-    token = json.loads(claims[0], object_pairs_hook=unique)
-    return token == claim(state, token["paths"])
+    return not final_issue(state, body)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--change")
+    parser.add_argument("--with-coverage", action="store_true", help="Print both lines for a final Verify report")
     for kind in ("openspec", "validation", "unit", "integration"):
         parser.add_argument("--" + kind, required=True)
     parser.add_argument("--base-spec", action="append", default=[])
+    parser.add_argument("--lists", nargs=2, required=True, metavar=("INT", "UNIT"))
+    parser.add_argument("--coverage-dir", default="coverage-proof")
     args = vars(parser.parse_args())
     try:
-        state = handoff.inspect(Path.cwd().resolve(), args.pop("change"))
-        print("verify-evidence: " + json.dumps(claim(state, args), ensure_ascii=False))
+        inventory = {}
+        state = handoff.inspect(Path.cwd().resolve(), args.pop("change"), capture_files=inventory)
+        with_coverage = args.pop("with_coverage")
+        token, receipt = _claim(state, args, inventory=inventory)
+        proof_line = "verify-evidence: " + json.dumps(token, ensure_ascii=False)
+        print(("coverage-receipt: " + receipt + "\n" if with_coverage else "") + proof_line)
     except (ValueError, *ERRORS) as error:
         print("Verify not confirmed: " + str(error), file=sys.stderr)
         sys.exit(2)

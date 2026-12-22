@@ -1,6 +1,6 @@
 # Окружение интеграционных тестов
 
-Режим «настоящая БД»: тесты ходят в отдельную тестовую PostgreSQL. Режим «подменённая» - `backend.md`, раздел 11; сеть наружу, MSW, nock и окружение экрана - `network.md`. В репозитории уже есть своё окружение - работать в нём, этот справочник - для пробелов и настройки с нуля. Проверено на Jest 30, Node 26, PostgreSQL 18, кроме помеченного «по документации». Другая СУБД (MySQL, MongoDB) - те же принципы: отдельная тестовая база, защита по хосту и имени до первой очистки, база на воркер; код окружения адаптировать и согласовать с пользователем.
+В режиме настоящей БД тесты ходят в отдельную тестовую PostgreSQL. Для подменённой БД смотри `backend.md`, раздел 11. Сеть, MSW, nock и окружение экрана описаны в `network.md`. В репозитории используй существующее окружение. Примеры ниже предназначены для настройки с нуля. Обновлённую процедуру создания и удаления баз нужно проверить в разрешённой изолированной среде. Для другой СУБД согласуй с пользователем адаптацию кода с той же изоляцией.
 
 ## 0. Что проверить до работы
 
@@ -20,6 +20,7 @@ module.exports = {
   testMatch: ['<rootDir>/test/integration/**/*.int.test.js'],
   globalSetup: '<rootDir>/test/integration/global-setup.js',
   globalTeardown: '<rootDir>/test/integration/global-teardown.js',
+  setupFiles: ['<rootDir>/test/integration/env.js'],
   testTimeout: 15000,
 };
 ```
@@ -50,29 +51,35 @@ const LOCAL = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 function assertSafeDbUrl(url, { requireTestName = true } = {}) {
   const u = new URL(url);
   if (!['postgres:', 'postgresql:'].includes(u.protocol)) throw new Error(`Неизвестная схема строки подключения: ${u.protocol}`);
-  // pg берёт хост и порт из параметров ?host= и ?port= вместо адреса - такие строки не принимать.
-  for (const key of ['host', 'hostaddr', 'port']) if (u.searchParams.has(key)) throw new Error(`Параметр ${key}= в строке подключения не допускается`);
-  const host = u.hostname || process.env.PGHOST || 'localhost'; // пустой хост pg заменяет на PGHOST
+  for (const key of u.searchParams.keys()) {
+    if (key !== 'sslmode') throw new Error('В примере разрешён только параметр sslmode');
+  }
+  const host = u.hostname;
   const db = decodeURIComponent(u.pathname.slice(1));
   if (!LOCAL.has(host)) throw new Error(`Тесты пишут в БД только на локальном хосте, а не на ${host}`);
-  if (requireTestName && !/(^|_)test(_|$)/.test(db)) throw new Error(`В имени тестовой БД должна быть отдельная часть test (app_test, test_app): ${db}`);
+  if (requireTestName && (!/^[a-z][a-z0-9_]{0,62}$/.test(db) || !/(^|_)test(_|$)/.test(db))) {
+    throw new Error('Требуется короткое имя тестовой БД с отдельной частью test');
+  }
   return u.toString();
 }
 // База своего воркера (globalSetup раздела 4 задаёт TEST_DB_BASE)
 function workerDbUrl() {
-  if (!process.env.TEST_DB_BASE) throw new Error('Нет TEST_DB_BASE: globalSetup интеграционного конфига не запускался - запускать командой интеграционных тестов');
+  const { TEST_DB_BASE: base, JEST_WORKER_ID: id } = process.env;
+  if (!/^[a-z][a-z0-9_]{0,15}_test_[0-9a-f]{24}$/.test(base || '') || !/^[1-9][0-9]{0,8}$/.test(id || '')) {
+    throw new Error('Проверь globalSetup интеграционного конфига и номер воркера');
+  }
   const u = new URL(process.env.TEST_ADMIN_DATABASE_URL);
-  u.pathname = `/${process.env.TEST_DB_BASE}_${process.env.JEST_WORKER_ID}`;
+  u.pathname = `/${base}_${id}`;
   return assertSafeDbUrl(u.toString());
 }
 module.exports = { assertSafeDbUrl, workerDbUrl };
 ```
 
-- Защита отвергает строки с `?host=`, `?hostaddr=`, `?port=`, чужой схемой и пустым хостом при `PGHOST` на чужой сервер; `localhost:5432` без пароля и параметры вроде `?sslmode=disable` принимает.
+- Для примера задай явный локальный хост. Пустой хост и параметры подмены адреса или БД запрещены. Если конфигурация требует дополнительных параметров помимо `sslmode`, отдельно проверь фактическое подключение до адаптации примера.
 - Unix-сокет защита не принимает: сокет тоже можно пробросить через `ssh`. Локальная PostgreSQL - подключаться к `127.0.0.1`, защиту не ослаблять.
 - **`localhost` ещё не значит «своя база».** `kubectl port-forward`, `ssh -L` и облачные прокси слушают `127.0.0.1`, а ведут на сервер стенда. До первого прогона: `lsof -nP -iTCP:<порт> -sTCP:LISTEN`, где `<порт>` - из строки подключения, без него - `PGPORT`, иначе 5432. Порт должен слушать `postgres` или процесс Docker-среды, а не `kubectl`, `ssh`, `cloud-sql-proxy` и подобные. Colima, Rancher Desktop и Lima пробрасывают порты через `ssh` - для них сверить порт с `docker ps`. Пустой вывод (порт слушает процесс другого пользователя) или сомнение - вопрос пользователю, без `sudo`.
 - Testcontainers отдаёт `localhost` или `127.0.0.1` - защита проходит. Docker на удалённой машине - добавлять хост в список только по решению пользователя.
-- Административное подключение (база `postgres`, через которое создаются тестовые) проверяется только по хосту: `requireTestName: false`.
+- Только для административного подключения к отдельной локальной PostgreSQL можно отключить требование к имени базы через `requireTestName: false`. Все остальные проверки остаются. Разрешение на создание и очистку баз проверь заранее. В разделе 4 `TEST_DB_NAME` задаёт только префикс, `TEST_DB_BASE` формирует сам запуск.
 - Хелпер очистки таблиц, если он есть (общая база, раздел 5), сам вызывает защиту на своей строке подключения и чистит явный список таблиц, а не всё подряд из `information_schema`.
 - Защиту не ослаблять «на время»: она стоит между тестом и чужими данными.
 

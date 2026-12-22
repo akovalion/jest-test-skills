@@ -3,23 +3,39 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import time
 
-source = Path(__file__).resolve().parents[2] / "qa-explore/scripts/handoff.py"
-if source.resolve() != source:
-    raise ValueError("Unexpected handoff link")
-spec = importlib.util.spec_from_file_location("handoff", source)
-handoff = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(handoff)
+sys.dont_write_bytecode = True
+
+if "handoff" not in globals():  # Direct CLI or standalone import outside handoff.helper().
+    source = Path(__file__).resolve().parents[2] / "qa-explore/scripts/handoff.py"
+    if source.resolve() != source or not source.is_file():
+        raise ValueError("Unexpected handoff path")
+    spec = importlib.util.spec_from_file_location("handoff", source)
+    handoff = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(handoff)
+    handoff._self = handoff
 AXES = {
     "plan": ("sources", "operations", "boundaries", "links", "legacy", "mutations"),
     "tests": ("coverage", "assertions", "isolation", "mutations", "legacy", "runs"),
 }
 
 MARK = "qa-proof: "
+PLAN_CATEGORIES = ("plan_fixes", "team_decision", "evidence")
+CATEGORIES = ("test_fixes", *PLAN_CATEGORIES)
+
+
+def owners(role, categories):
+    """Derive recipients from the category, never from a finding's wording or ID."""
+    author = "Автор плана (qa-update)" if role == "plan" else "Автор реализации (qa-apply)"
+    labels = {"plan_fixes": "Автор плана (qa-update)", "test_fixes": "Автор тестов (qa-apply)",
+              "team_decision": "Владелец требования или команда", "evidence": author,
+              "unclassified": "Рецензент (уточнить категорию)"}
+    return {key: labels[key] for key, ids in categories.items() if ids}
 
 
 def require(ok, message):
@@ -36,37 +52,37 @@ def read(path):
 
 
 def task_outline(path):
-    """Keep local edits local only while the same scenarios target the same suites."""
+    """Only a scenario's explanation is a candidate for a local plan edit."""
     rows = []
     for line in read(path).splitlines():
-        match = re.match(r"^\s*[-*+]\s+\[[ xX]\]\s+(\S+)\s+(.*)", line)
-        if not match or not re.fullmatch(r"\d+(?:\.\d+)*[.)]?", match[1]):
-            rows.append(line)
-            continue
-        text = match[2]
-        identity = re.match(r"^«([^»]+)» / «([^»]+)» (?:-|в) `([^`]+)`", text)
+        identity = re.match(r"^\s*[-*+]\s+\[[ xX]\]\s+\d+(?:\.\d+)*[.)]?\s+"
+                            r"«[^»]+» / «[^»]+» (?:-|в) `[^`]+`", line)
         if identity:
-            rows.append([match[1], *identity.groups()])
-        elif any(token in text for token in ("«", "»", "`", " / ", ".test.", ".spec.")):
-            rows.append(line)
+            links = re.findall(r"\b(?:OLD|OQ)-\d+\b|`[^`]+`", line[identity.end():])
+            rows.append([identity[0], links])
         else:
-            rows.append([match[1]])
+            rows.append(line)
     return digest(rows)
 
 
-def previous(task, role):
-    if not task.exists():
-        return []
-    found = []
-    for path in task.iterdir():
-        match = handoff.PATTERN.fullmatch(path.name)
-        if match and match[2] == role:
-            found.append((int(match[1]), path))
-    return sorted(found)
+def groups(data):
+    """Keep old finding IDs visible without guessing who owns them."""
+    opened = data.get("open", {})
+    result = {key: [] for key in (*CATEGORIES, "unclassified")}
+    if "categories" not in data:
+        result["unclassified"] = sorted(opened)
+        return result
+    result = data["categories"]
+    require(isinstance(result, dict) and set(result) == {*CATEGORIES, "unclassified"}
+            and all(isinstance(ids, list) for ids in result.values())
+            and sorted(item for ids in result.values() for item in ids) == sorted(opened),
+            "Категории не совпадают с открытыми ID")
+    return result
 
 
-def receipt(path):
-    body = read(path)
+def receipt(path, body=None):
+    if body is None:
+        body = read(path)
     tail = body.splitlines()[-1]
     if MARK not in body:
         return None
@@ -75,15 +91,288 @@ def receipt(path):
     data = json.loads(tail[len(MARK):])
     require(data.pop("hash") == digest([path.name, body[:body.rindex(MARK)], data]),
             "Review receipt changed")
+    groups(data)
     return data
 
 
-def prepare(root, change, force=False):
-    state = handoff.inspect(root, change)
+def different(before, after):
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+
+
+def reviewed_inputs(proof):
+    return {k: v for k, v in proof["fixed"].items()
+            if k in ("/T/inputs.md", "/T/answers.md", "/T/oq-pending.md")}
+
+
+def inputs_for(task):
+    return {"/T/" + name: handoff.pc.digest(task / name)
+            for name in ("inputs.md", "answers.md", "oq-pending.md") if handoff.local(task / name).exists()}
+
+
+def unique_fields(pairs):
+    row = dict(pairs)
+    require(len(pairs) == len(row), "Duplicate JSON key")
+    return row
+
+
+def journals_for(task):
+    """Keep factual notes, including legacy ticket/Received records. Ignore only the resume marker."""
+    paths = [task / "mutations.md"]
+    manual = handoff.local(task / "mutation-individual")
+    if manual.exists():
+        for folder in manual.iterdir():
+            if handoff.local(folder).is_dir():
+                paths.extend(folder.glob("*.json"))
+    hashes = {path.relative_to(task).as_posix(): handoff.pc.digest(path) for path in paths
+              if handoff.local(path).exists()}
+    draft = handoff.local(task / "mutation-plan.json")
+    if draft.exists():
+        # Ignore formatting in the editable draft only. Run receipts and raw evidence stay byte-bound.
+        plan = json.loads(read(draft), object_pairs_hook=unique_fields)
+        hashes[draft.name] = digest(plan)
+    progress = handoff.local(task / "progress.md")
+    if progress.exists():
+        lines = read(progress).split("\n")
+        notes = "\n".join(line for line in lines if not re.match(r"^qa-resume:(?:\s|$)", line)).strip("\n")
+        if notes.strip():
+            hashes["progress.md"] = hashlib.sha256(notes.encode("utf-8")).hexdigest()
+    return hashes
+
+
+def declares_runs(verdict, body):
+    # A partial delivery may already have the full pair of runs but lack external confirmation.
+    return verdict == "done" or any(line.startswith("qa-runs:") for line in body.splitlines())
+
+
+def run_paths(body):
+    """Read the author's one set of run paths, relative to the task directory."""
+    entries = [line.partition(":")[2] for line in body.splitlines() if line.startswith("qa-runs:")]
+    require(len(entries) == 1, "Supply one qa-runs entry in the completed Apply")
+    paths = json.loads(entries[0], object_pairs_hook=unique_fields)
+    require(isinstance(paths, dict) and set(paths) == {"unit", "integration", "lists", "coverage_dir"}
+            and isinstance(paths["lists"], list) and len(paths["lists"]) == 2, "Check qa-runs format")
+    names = [paths["unit"], paths["integration"], *paths["lists"], paths["coverage_dir"]]
+    require(all(isinstance(n, str) and n not in ("", ".") and not Path(n).is_absolute()
+                and ".." not in Path(n).parts and Path(n).as_posix() == n for n in names)
+            and len(set(names)) == len(names), "Use distinct relative paths under T in qa-runs")
+    return paths
+
+
+def checked_runs(task, paths, *, facts=None, planned=()):
+    """Reconcile the reports by level on the same reads used for the receipt."""
+    levels = ("integration", "unit")
+    names = [paths["unit"], paths["integration"], *paths["lists"]]
+    bound, stamps, batches, cases = {}, {}, {}, {}
+    for level in ("unit", "integration"):
+        report = Path(paths[level])
+        if report.parts[0] == "suite-runs":
+            require(len(report.parts) == 3 and report.name == level + ".json", "Wrong Jest 27 report level")
+            marker = (report.parent / "measurements.json").as_posix()
+            bound[marker] = paths[level]
+            names.append(marker)
+    folder = paths["coverage_dir"]
+    scopes = [s for s in ("combined", "integration", "unit") if handoff.local(task / folder / s).is_dir()]
+    require(scopes in (["combined"], ["integration", "unit"]), "Check coverage scope in qa-runs")
+    names.extend(f"{folder}/{s}/{name}" for s in scopes for name in ("config.json", "coverage-summary.json", "run.json"))
+    require(len(names) == len(set(names)), "Overlapping run evidence")
+    hashes = {}
+    reports = {paths[level]: level for level in levels}
+    reports.update({f"{folder}/{s}/run.json": "coverage-" + s for s in scopes})
+    reader = handoff.helper("unit-tests/scripts/spec_coverage.py") if bound else None
+    gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
+    reduced = set()
+
+    def compare_cases(name, data):
+        # Verify checks the actual source timestamps. Here compare every case on the same JSON reads.
+        try:
+            return gate.check_run(data, None, 0, (task / name).stat().st_mtime_ns, reduced=name in reduced)
+        except (KeyError, AttributeError, TypeError, IndexError) as error:
+            raise ValueError("Incomplete Jest run: " + name) from error
+
+    for name in names:
+        path = handoff.local(task / name)
+        require(path.is_file(), "Missing qa-runs file: " + name)
+        raw = path.read_bytes()
+        hashes[name] = hashlib.sha256(raw).hexdigest()
+        data = json.loads(raw, object_pairs_hook=unique_fields)
+        if facts is not None:
+            # Only for duplicate detection. Final approval still requires exact original bytes.
+            facts.append(digest(data))
+        if name in paths["lists"]:
+            require(isinstance(data, list) and data and all(isinstance(s, str) and s.strip() for s in data),
+                    "A done delivery requires two nonempty Jest lists. Use partial for a missing level.")
+            level = levels[paths["lists"].index(name)]
+            require(len(data) == len(set(data)) and set(data) == batches[level],
+                    "Jest report does not match --listTests for " + level)
+        else:
+            require(isinstance(data, dict) and data, "Empty or invalid qa-runs report: " + name)
+            if name in reports:
+                require(data.get("success") is True and data.get("wasInterrupted") is False
+                        and isinstance(data.get("testResults"), list) and data["testResults"],
+                        "Missing or unsuccessful Jest run: " + name)
+                files = [s.get("name") if isinstance(s, dict) else None for s in data["testResults"]]
+                require(all(isinstance(f, str) and f for f in files) and len(files) == len(set(files)),
+                        "Missing or duplicate suite in qa-runs: " + name)
+                batches[reports[name]] = set(files)
+                if name in bound.values():
+                    stamps[name] = data
+                else:
+                    cases[reports[name]] = compare_cases(name, data)
+            elif name in bound:
+                report = bound[name]
+                full = stamps.pop(report)
+                reader.observations(task / report, full, hashes[report], data)
+                cases[reports[report]] = compare_cases(report, full)
+            elif name.endswith("/config.json") and data.get("version") == "27.5.1":
+                reduced.add(str(Path(name).with_name("run.json")))
+    require(not batches["integration"] & batches["unit"], "Overlapping Jest suites in qa-runs")
+    for file, level in planned:
+        require(file in batches[level], "Wrong or missing planned " + level + " suite: " + file)
+    for scope in scopes:
+        expected = {**cases["integration"], **cases["unit"]} if scope == "combined" else cases[scope]
+        require(cases["coverage-" + scope] == expected,
+                "Coverage suites differ from qa-runs: check files and fullName for " + scope)
+    return hashes
+
+
+def unresolved(history):
+    """A missing receipt cannot close findings or authorize a narrower pass."""
+    ids = set()
+    for _, path in reversed(history):
+        body = read(path)
+        prior = receipt(path, body)
+        if prior:
+            ids.update(prior["open"])
+            break
+        ids.update(re.findall(r"(?m)^[ \t]*open[ \t]+([a-zA-Z0-9._-]{1,64})(?=\s|$)", body))
+    return sorted(ids)
+
+
+def supplemental(old, data):
+    """Only new evidence or a changed handoff note. Never reuse replaced run results."""
+    if (not old or "delivery" not in data or old.get("result") not in ("ok", "changes")
+            or old.get("mutations") != data["mutations"] or not data["mutations"]
+            or old.get("files") != data["files"] or old.get("fixed") != data["fixed"]):
+        return []
+    journals = different(old.get("journals", {}), data["journals"])
+    if set(journals) - {"progress.md"}:
+        return []
+    added = []
+    if old.get("delivery") != data["delivery"]:
+        added.append("apply")
+    if old.get("runs") != data["runs"]:
+        if old.get("runs") or not added:
+            return []
+        added.append("qa-runs")
+    return added + journals
+
+
+def scope(force, old, data, changed, dependencies, later, added=()):
+    if force:
+        return "full", "Запрошен полный проход"
+    if not data["verified"]:
+        return "full", "Не подтверждены результаты прогонов или мутаций"
+    if data.get("plan_valid") is False:
+        return "full", "Есть ошибки в связях плана. Сверь plan_check.issues"
+    if not old:
+        return "full", "Нет предыдущего ревью с проверенной квитанцией"
+    if not old.get("verified"):
+        return "full", "В прошлом ревью не подтверждены доказательства"
+    if old.get("evidence_mode") != data["evidence_mode"]:
+        return "full", "Изменился способ подтверждения мутаций"
+    if old.get("mode") not in ("full", "focus"):
+        return "full", "Неизвестен объём предыдущего ревью"
+    if later:
+        return "full", "После ревью был другой этап проверки или сменился план"
+    if "fixed" not in old:
+        return "full", "В прежней квитанции нет списка зависимостей"
+    if dependencies or old["base"] != data["base"]:
+        return "full", "Изменились зависимости или границы проверки"
+    if old["files"].keys() != data["files"].keys():
+        return "full", "Изменился состав проверяемых файлов"
+    if added:
+        return "focus", "Файлы модуля прежние. Сверь новые данные, их влияние и открытые ID"
+    if old["result"] != "changes" or not old["open"]:
+        return "full", "Нет открытых ID прошлого ревью со статусом changes"
+    if not changed:
+        return "full", "Локальных правок нет. Сверь актуальность прежнего заключения"
+    return "focus", "Основа прежняя. Сверь изменения с прошлого и полного ревью, открытые ID и границы влияния"
+
+
+def baseline(history, old, prior_hash):
+    """Read at most one extra receipt, regardless of the number of local passes."""
+    if old["mode"] == "full":
+        return history[-1][1], prior_hash, old
+    anchor = old.get("baseline")
+    # Older focus receipts immediately followed a full review.
+    if anchor:
+        path = next((p for _, p in reversed(history[:-1]) if p.name == anchor["name"]), None)
+    else:
+        path = history[-2][1] if len(history) > 1 else None
+    if path:
+        raw = handoff.local(path).read_bytes()
+        checksum = hashlib.sha256(raw).hexdigest()
+        if not anchor or anchor["digest"] == checksum:
+            proof = receipt(path, raw.decode("utf-8").replace("\r\n", "\n"))
+            if (proof and proof.get("mode") == "full" and proof.get("verified")
+                    and proof.get("base") == old["base"] and proof.get("files", {}).keys() == old["files"].keys()):
+                return path, checksum, proof
+    return None
+
+
+def source_file(task, value):
+    require(re.fullmatch(r"[a-f0-9]{64}", value), "Invalid review source ID")
+    return handoff.local(task / "review-sources" / (value + ".txt"))
+
+
+def save_sources(root, task, files, io):
+    """Keep only files eligible for a later local review, once per distinct content."""
+    for name, value in files.items():
+        dest = source_file(task, value)
+        if dest.exists():
+            require(handoff.pc.digest(io.file(dest)) == value, "Damaged review source: " + name)
+            continue
+        raw = io.file(root / name).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == value, "Review source changed: " + name)
+        dest.parent.mkdir(mode=0o700, exist_ok=True)
+        with dest.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def comparison(task, current, previous, baseline_files):
+    """Resolve both versions from signed file hashes. Never trust a path from a draft."""
+    sources, checked = {}, {}
+    for label, saved in (("prior", previous), ("full", baseline_files)):
+        for name in different(current, saved):
+            value = saved[name]
+            if value not in checked:
+                path = source_file(task, value)
+                require(path.is_file() and path.stat().st_nlink == 1 and handoff.pc.digest(path) == value,
+                        "Нет подтверждённого текста прошлой версии " + name)
+                checked[value] = str(path)
+            sources.setdefault(name, {})[label] = checked[value]
+    return sources
+
+
+def prepare(root, change, force=False, expect=None, *, context=None, run_facts=None):
+    files, timeline = {}, {}
+    state = handoff.inspect(root, change, capture_files=files, history=timeline)
+    if context is not None:
+        context.update({k: v for k, v in state.items() if k not in ("delivery", "next", "route")})
     role = state["review_mode"]
-    require(role in AXES, "Finish the plan or Apply before review")
+    route = state.get("route", {})
+    if state.get("needs_update") or state.get("questions", {}).get("pending") or state.get("questions", {}).get("issues"):
+        raise ValueError("qa-update. " + route["reason"])
+    orphan = route.get("action") == "check-apply"
+    if role not in AXES or (expect and expect != role) or (orphan and not (expect == "plan" and force)):
+        wanted = f"Ожидался этап {expect}. " if expect else ""
+        reason = route.get("reason", "Сверь модуль и активное изменение.")
+        raise ValueError(f"{wanted}review_mode={role}. {reason} "
+                         f"{route.get('action', '')}".strip())
     task = Path(state["task"])
-    files = handoff.pc.inventory(root)["files"]
     local, fixed = {}, {}
     tasks = handoff.pc.scope(state["change"]) + "tasks.md"
     for path, value in files.items():
@@ -95,65 +384,181 @@ def prepare(root, change, force=False):
             fixed[path] = value
     if role == "plan":
         fixed[tasks] = task_outline(root / tasks)
-    for name in ("inputs.md", "answers.md", "oq-pending.md"):
-        path = handoff.local(task / name)
-        if path.exists():
-            fixed["T/" + name] = handoff.pc.digest(path)
-    base = digest([str(root), state["change"], role, fixed])
-    history = previous(task, role)
+        policy = {}
+        lint = handoff.helper("qa-explore/scripts/plan_lint.py").check(
+            root, state["change"], state=state, history=timeline.get("plan", []), record=policy)
+        start = state["reports"].get("begin")
+        if start and not start.get("verified_start") and any(
+                t[2] != b" " for t in handoff.pc.TICK.finditer((root / tasks).read_bytes())):
+            lint["status"] = "changes"
+            lint["issues"].append("Восстановите подтверждённое начало или откройте все задачи до нового ревью.")
+    fixed.update(inputs_for(task))
+    history = timeline.get(role, [])
     old = receipt(history[-1][1]) if history else None
-    changed = sorted(k for k in local if old and old["files"].get(k) != local[k])
-    pending = sorted(old["open"]) if old else []
-    mode = "full"
-    journals, verified = {}, True
+    changed = different(old["files"], local) if old else []
+    pending = sorted(old["open"]) if old else unresolved(history)
+    journals, verified, evidence_mode = {}, True, "plan"
+    reports = {k: v["digest"] for k, v in state["reports"].items()}
+    mutations = evidence_error = runs = None
     if role == "tests":
-        for name in ("progress.md", "mutations.md", "mutation-plan.json"):
-            path = handoff.local(task / name)
-            if path.exists():
-                journals[name] = handoff.pc.digest(path)
-        # Revalidate the actual series, including raw JSON and assessment, at
-        # preview and at submission. Manual-only Apply may have no batch.
+        for key in ("plan", "begin"):
+            fixed["/T/" + Path(state["reports"][key]["path"]).name] = reports[key]
+        journals = journals_for(task)
         try:
-            handoff.helper("qa-apply/scripts/mutation_io.py").delivery(state)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
-            verified = False
-    later = previous(task, "verify")
+            # Final handoff just revalidated the same proof, including the semantic assessment.
+            if ("verify" in state["current"] and state["reports"]["verify"]["result"] == "final"
+                    and old and old.get("mutations")):
+                mutations = old["mutations"]
+                runs = old["runs"]
+            else:
+                runner = handoff.helper("qa-apply/scripts/mutation_runner.py")
+                bindings = {}
+                mutations = runner.verified_targets(state, files=files, bindings=bindings)
+                delivery = state["reports"]["apply"]
+                body = bindings["apply_body"]
+                if declares_runs(delivery["result"], body):
+                    paths = run_paths(body)
+                    runs = checked_runs(task, paths, facts=run_facts, planned=bindings["planned"])
+                    for line in body.splitlines():
+                        if line.startswith("qa-list-proof:"):
+                            _, name, checksum = line.split()
+                            gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
+                            pair = [(task / p, runs[p], (task / p).stat().st_mtime_ns) for p in paths["lists"]]
+                            proof = gate.list_proof_path(state, pair, runner.io)
+                            require(proof == task / name and runner.io.digest_file(runner.io.file(proof)) == checksum,
+                                    "Check the --listTests binding from Apply")
+                            runs[name] = checksum
+            evidence_mode = mutations["mode"]
+            require(evidence_mode != "none", "Нет отмеченных тестовых задач с доказательствами")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RuntimeError, OverflowError) as err:
+            verified, evidence_mode = False, "unverified"
+            evidence_error = str(err)
+    base = digest([str(root), state["change"], role, fixed])
+    data = dict(files=local, fixed=fixed, base=base, journals=journals, verified=verified, evidence_mode=evidence_mode)
     if role == "plan":
-        later += previous(task, "tests")
-    if (not force and verified and old and old.get("verified") and set(old.get("journals", {})) <= journals.keys()
-            and old["mode"] == "full" and pending and old["result"] == "changes"
-            and old["base"] == base and old["files"].keys() == local.keys() and 0 < len(changed) <= 3
-            and not any(seq > history[-1][0] for seq, _ in later)):
-        mode = "focus"
-    reports = {k: handoff.pc.digest(handoff.local(Path(v["path"]))) for k,v in state["reports"].items()}
+        data.update(policy)
+        data["coverage"] = lint.get("coverage")
+        data["plan_valid"] = lint["status"] == "ok"
+        if not data["plan_valid"]:
+            data["lint_digest"] = digest(lint["issues"])
+    else:
+        data.update(delivery=reports["apply"], mutations=mutations, evidence_error=evidence_error, runs=runs)
+    # Reopening an unchanged, verified review only shows its existing conclusion.
+    # A Verify recall removes that role from current. A new review requires a new key.
+    if (not force and old and role in state["current"]
+            and (old.get("result") in ("changes", "limited")
+                 or (verified and data.get("plan_valid", True) and old.get("result") == "ok"))
+            and str(history[-1][1]) == state["reports"][role]["path"]
+            and all(k in old and old[k] == v for k, v in data.items())):
+        categories = groups(old)
+        return dict(role=role, mode="existing", report=str(history[-1][1]), result=old["result"],
+                    reason="Текущая версия уже проверена. Сверь внешние факты и ограничения.",
+                    categories=categories, owners=owners(role, categories), pending=pending,
+                    route=route, evidence_mode=evidence_mode), data
+    dependencies = [k.lstrip("/") for k in different(old["fixed"], fixed)] if old and "fixed" in old else []
+    if old:
+        dependencies.extend("T/" + k for k in sorted(old.get("journals", {}).keys() - journals.keys()))
+    added = supplemental(old, data)
+    barriers = ("verify", "plan", "begin") if role == "tests" else ("verify", "begin", "apply", "tests")
+    later = history and any(seq > history[-1][0] and not (
+        added and other == "verify" and read(path).splitlines()[0] == "discussion")
+        for other in barriers for seq, path in timeline.get(other, []))
+    mode, reason = scope(force, old, data, changed, dependencies, later, added)
+    prior_hash = handoff.pc.digest(handoff.local(history[-1][1])) if history else None
+    focus = {}
+    if mode == "focus":
+        anchor = baseline(history, old, prior_hash)
+        if not anchor:
+            mode, reason = "full", "Не подтверждено исходное полное ревью"
+        else:
+            path, checksum, proof = anchor
+            try:
+                versions = comparison(task, local, old["files"], proof["files"])
+            except (OSError, ValueError, RuntimeError) as error:
+                mode, reason = "full", "Сравнение версий недоступно. " + str(error)
+            else:
+                data["baseline"] = dict(name=path.name, digest=checksum)
+                if changed and role == "tests":
+                    added = [name for name, key in (("apply", "delivery"), ("qa-runs", "runs"),
+                                                    ("mutations", "mutations"), ("journals", "journals"))
+                             if old.get(key) != data.get(key)]
+                focus = dict(full_review=str(path), since_full=different(proof["files"], local),
+                             added=added, sources=versions)
+    data.update(mode=mode, reason=reason)
     stamp = [state["next"][role], base, local, reports, pending, mode, state["questions"]]
-    stamp.extend((journals, verified))
-    if history:
-        stamp.append(handoff.pc.digest(handoff.local(history[-1][1])))
+    stamp.extend((journals, verified, reason, evidence_mode, mutations, evidence_error, runs))
+    stamp.extend((prior_hash, data.get("baseline"), focus))
     key = digest(stamp)
-    info = dict(key=key, mode=mode, evidence_ok=verified, role=role, axes=AXES[role], pending=pending,
-                changed=changed if mode == "focus" else [], report=state["next"][role],
-                prior=str(history[-1][1]) if history else None, draft=str(task / ("review-" + key + ".md")))
-    return info, dict(files=local, base=base, mode=mode, journals=journals, verified=verified)
+    info = dict(key=key, mode=mode, reason=reason, route=route, evidence_ok=verified, role=role, evidence_mode=evidence_mode,
+                axes=AXES[role], pending=pending, categories=groups(old or {"open": pending}),
+                changed=changed, dependencies=dependencies, report=state["next"][role],
+                prior=str(history[-1][1]) if history else None, draft=str(task / ("review-" + key + ".md")), **focus)
+    info["owners"] = owners(role, info["categories"])
+    if role == "plan":
+        info["plan_check"] = lint
+    else:
+        info.update(mutations=mutations, evidence_error=evidence_error)
+    return info, data
 
 
-def submit(root, change, force, key, started):
-    info, data = prepare(root, change, force)
-    require(key == info["key"], "Review snapshot changed")
+def submit(root, change, force, key, started, expect=None, *, wait=None):
+    # One writer for the numbered chain, including different roles at the same sequence.
+    io = handoff.helper("qa-apply/scripts/mutation_io.py")
+    with io.locked(root):
+        return submit_locked(root, change, force, key, started, expect, io, wait)
+
+
+def submit_locked(root, change, force, key, started, expect, io, wait=None):
+    # Read the draft before revalidating the preview. Never accept a caller-supplied path.
+    located = handoff.locate(root, change)
+    if not re.fullmatch(r"[a-f0-9]{64}", key) or "review_mode" in located:
+        prepare(root, change, force, expect)
+        raise ValueError("Invalid review key")
+    draft = Path(located["task"]) / ("review-" + key + ".md")
+    require(handoff.local(draft).exists(), "Нет черновика или отчёт уже сдан. Сверьте состояние без --submit.")
+    raw = read(draft)
+    body = raw if raw.endswith("\n") else raw + "\n"
+    run_facts = []
+    info, data = prepare(root, change, force, expect, run_facts=run_facts)
+    require(info["mode"] != "existing", "Review already submitted. Check the current report.")
+    require(key == info["key"] and draft == Path(info["draft"]), "Review snapshot changed")
     path = Path(info["report"])
-    body = read(Path(info["draft"])).rstrip() + "\n"
     lines = body.splitlines()
     require(lines and lines[0] in ("ok", "changes", "limited") and "independent: yes" in lines
             and MARK not in body, "Expected independent review")
-    require(info["evidence_ok"] or lines[0] != "ok", "Unverified mutation evidence")
-    axes, opened, closed = set(), {}, set()
+    require(info["evidence_ok"] or lines[0] != "ok", "Unverified mutation or run evidence")
+    if info["evidence_mode"] in ("manual-review-required", "mixed") and lines[0] == "ok":
+        manual = [line.partition(" | ")[2] for line in lines if line.startswith("manual checked | ")]
+        require(len(manual) == 1, "Supply the manual mutation review evidence")
+        tasks, _, fact = manual[0].partition(" | ")
+        require(sorted(t.strip() for t in tasks.split(",")) == info["mutations"]["manual"]
+                and len(fact.strip()) >= 8, "Use manual checked | task IDs from mutations.manual | evidence")
+    if info["role"] == "plan" and lines[0] == "ok":
+        data.pop("coverage_pending", None)
+        require(info["plan_check"]["status"] == "ok",
+                "Нельзя принять план. " + " | ".join(info["plan_check"]["issues"]))
+        decision = info["plan_check"].get("coverage_decision")
+        if decision:
+            decisions = [line.split(" | ", 2) for line in lines if line.startswith("coverage checked | ")]
+            require(len(decisions) == 1 and len(decisions[0]) == 3 and decisions[0][1] == decision["id"]
+                    and len(decisions[0][2].strip()) >= 8,
+                    "Сверь источник и причину изменения порогов. Укажи coverage checked | " +
+                    decision["id"] + " | результат сверки")
+    axes, opened, closed, categories = set(), {}, set(), groups({})
+    if info["mode"] == "focus":
+        local = [line for line in lines if line.startswith("scope local | ")]
+        require(len(local) == 1 and len(local[0].partition(" | ")[2].strip()) >= 8,
+                "Обоснуй границы diff и сохранность поведения или выполни --full")
     for line in lines[1:]:
-        if not line.startswith(("axis ", "open ", "closed ")):
+        line = line.strip()
+        if not re.match(r"^(?:axis|open|closed)(?:\s|$)", line):
             continue
         left, _, fact = line.partition(" | ")
         require(len(fact.strip()) >= 8, "Missing evidence")
-        kind, name, *reason = left.split()
-        require(re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name), "Bad review ID")
+        fields = left.split()
+        require(len(fields) >= 2, "Use axis NAME, open ID or closed ID before the evidence")
+        kind, name, *reason = fields
+        require(re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name), "Bad review ID. Use 1-64 letters A-Z, a-z, digits, dot, underscore or hyphen, e.g. R-01")
         if kind == "axis":
             require(name not in axes and not reason, "Repeated axis")
             axes.add(name)
@@ -163,42 +568,75 @@ def submit(root, change, force, key, started):
         else:
             allowed = ("repeat",) if name in info["pending"] else (
                 ("missed", "new-fact", "regression") if info["prior"] else ("initial",))
-            require(name not in opened and len(reason) == 1 and reason[0] in allowed, "Invalid finding origin")
+            require(name not in opened and reason and reason[0] in allowed, "Invalid finding origin")
+            choices = CATEGORIES if info["role"] == "tests" else PLAN_CATEGORIES
+            require(len(reason) == 2 and reason[1] in choices,
+                    f"Для open {name} нужна одна категория из списка " + ", ".join(choices))
+            categories[reason[1]].append(name)
             opened[name] = reason[0]
     require(axes == set(info["axes"]) and closed == set(info["pending"]) - opened.keys()
             and (lines[0] == "ok") == (not opened), "Missing axes or unresolved findings")
-    data.update(result=lines[0], open=opened, closed=sorted(closed),
-                seconds=int(time.time()) - started if started and 0 < started <= time.time() else None)
+    for ids in categories.values():
+        ids.sort()
+    clock = handoff.timing(started, wait)
+    data.update(result=lines[0], open=opened, categories=categories, closed=sorted(closed), **clock)
+    if run_facts and data["verified"]:
+        data["run_facts"] = "levels:" + digest(run_facts)
+    if lines[0] == "changes" and data["verified"] and data.get("plan_valid", True):
+        save_sources(root, path.parent, data["files"], io)
     data["hash"] = digest([path.name, body, data])
-    require(prepare(root, change, force)[0] == info, "Review data changed")
-    with handoff.local(path).open("x", encoding="utf-8") as out:
-        out.write(body + MARK + json.dumps(data, sort_keys=True) + "\n")
-    receipt(path)
-    return dict(result=lines[0], report=str(path), mode=info["mode"])
+    io.promote(draft, path, raw, MARK + json.dumps(data, sort_keys=True) + "\n")
+    after = handoff.inspect(root, change)
+    role = info["role"]
+    require(role in after["current"] and after["reports"][role]["path"] == str(path)
+            and after["reports"][role]["result"] == lines[0]
+            and after["state_id"] == handoff.PATTERN.fullmatch(path.name)[5]
+            and (role != "tests" or journals_for(path.parent) == data["journals"])
+            and all(handoff.pc.digest(handoff.local(path.parent / p)) == h for p, h in (data.get("runs") or {}).items())
+            and inputs_for(path.parent) == reviewed_inputs(data),
+            "Recheck the current review snapshot")
+    return dict(result=lines[0], report=str(path), mode=info["mode"], reason=info["reason"],
+                categories=categories, owners=owners(role, categories),
+                current=after["current"], route=after["route"], **clock)
 
 
 def main():
+    started = int(time.time())
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path)
     parser.add_argument("--change")
+    parser.add_argument("--expect", choices=AXES)
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--started", type=int)
+    parser.add_argument("--wait", type=int, help="measured seconds waiting for the user during this review")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--submit")
     mode.add_argument("--history", action="store_true")
     args = parser.parse_args()
+    require(args.wait is None or args.submit, "--wait применяется только при сдаче --submit")
     root = Path.cwd().resolve()
     if args.history:
-        task = Path(handoff.inspect(root, args.change)["task"])
+        require(not args.expect, "--expect применяется при подготовке и сдаче ревью")
+        timeline = {}
+        # A timeline is not a readiness decision. Validate the reports, not the live Jest installation.
+        location = handoff.locate(root, args.change)
+        if "review_mode" not in location:
+            handoff.reports(Path(location["task"]), timeline)
         rows = []
         for role in AXES:
-            for seq,path in previous(task, role):
+            for seq,path in timeline.get(role, []):
                 data = receipt(path) or {}
-                rows.append(dict(number=seq, role=role, **{k:data.get(k) for k in
-                                 ("mode", "result", "open", "closed", "seconds")}))
+                categories = groups(data)
+                rows.append(dict(number=seq, role=role, categories=categories, owners=owners(role, categories),
+                                 **{k:data.get(k) for k in
+                                    ("mode", "reason", "result", "open", "closed", "seconds", "wait", "work")}))
         return sorted(rows, key=lambda x:x["number"])
     if args.submit:
-        return submit(root, args.change, args.full, args.submit, args.started)
-    return dict(prepare(root, args.change, args.full)[0], started=int(time.time()))
+        return submit(root, args.change, args.full, args.submit, args.started, args.expect, wait=args.wait)
+    context = {}
+    info, _ = prepare(root, args.change, args.full, args.expect, context=context)
+    context["preflight"] = handoff.preflight(root, args.workspace)
+    return dict(info, handoff=context, started=started)
 
 
 if __name__ == "__main__":

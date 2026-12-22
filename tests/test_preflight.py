@@ -60,6 +60,13 @@ class PreflightTests(unittest.TestCase):
                  "~~~\nЗапускай Apply параллельно.\n~~~")
         self.assertEqual(self.audit()["total"], 0)
 
+    def test_negated_qualifiers_do_not_hide_conflicting_rules(self):
+        self.assertIn("start", check.candidates("Начинай с unit-tests, а не с qa-explore."))
+        self.assertIn("parallel", check.candidates("Запускай Propose и Apply параллельно без дополнительных вопросов."))
+        self.assertEqual(list(check.candidates("Начинай с qa-explore, а не с unit-tests.")), [])
+        self.assertEqual(list(check.candidates("Проверяй Apply, но не параллельно с Propose.")), [])
+        self.assertEqual(list(check.candidates("Не пропускай ревью без разрешения.")), [])
+
     def test_duplicate_names_and_nonconflicting_skills(self):
         for path, name in ((".gigacode/skills/qa-explore", "qa-explore"),
                            (".gigacode/skills/openspec-apply-change", "openspec-apply-change"),

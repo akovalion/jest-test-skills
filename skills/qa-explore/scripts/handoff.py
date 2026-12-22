@@ -7,23 +7,29 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 sys.dont_write_bytecode = True
 source = Path(__file__).resolve().with_name('plan_check.py')
-spec = importlib.util.spec_from_file_location('plan_check', source)
-pc = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pc)
-oq_spec = importlib.util.spec_from_file_location('questions', source.with_name('questions.py'))
-oq = importlib.util.module_from_spec(oq_spec)
-oq_spec.loader.exec_module(oq)
-audit_spec = importlib.util.spec_from_file_location('preflight', source.with_name('preflight.py'))
-audit = importlib.util.module_from_spec(audit_spec)
-audit_spec.loader.exec_module(audit)
+_modules = {}
+_self = sys.modules.get(__name__) if __name__ == '__main__' else None
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')
 VERDICTS = {'plan': {'ok', 'changes', 'limited'}, 'begin': {'started'},
             'apply': {'done', 'partial'}, 'tests': {'ok', 'changes', 'limited'},
             'verify': {'final', 'discussion', 'blocked', 'review-plan', 'review-tests'}}
+
+
+def timing(started, wait=None):
+    """Keep unknown waits unknown. All stages and reviews use the same second boundaries."""
+    now = int(time.time())
+    if started is not None and not (type(started) is int and 0 < started <= now):
+        raise ValueError("Check the actual start time")
+    seconds = now - started if started else None
+    if wait is not None and not (type(wait) is int and seconds is not None and 0 <= wait <= seconds):
+        raise ValueError("Check measured wait time")
+    return dict(started=started, ended=now, seconds=seconds, wait=wait,
+                work=seconds - wait if wait is not None else None)
 
 
 def fingerprint(data):
@@ -36,15 +42,99 @@ def local(path):
     return path
 
 
+def _identity(script):
+    stat = local(script).stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def helper(name):
-    script = local(source.parents[2] / name)
+    """Share only installed Python code within this command. Never retain module evidence."""
+    root = source.parents[2]
+    script = root / name
+    if root not in script.parents or script.suffix != '.py' or script.parent.name != 'scripts':
+        raise ValueError('Expected an installed helper')
+    identity = _identity(script)
+    if script in _modules:
+        previous, module = _modules[script]
+        if previous != identity:
+            raise ValueError('Installed helper changed during command: ' + script.name)
+        return module
+    entry = sys.modules.get("__main__")
+    if (_self is not None and getattr(entry, "handoff", None) is _self
+            and getattr(entry, "__file__", None) == str(script)):
+        _modules[script] = identity, entry
+        return entry
     spec = importlib.util.spec_from_file_location(script.stem, script)
     module = importlib.util.module_from_spec(spec)
+    if _self is not None:
+        module.handoff = _self
     spec.loader.exec_module(module)
+    if _identity(script) != identity:
+        raise ValueError('Installed helper changed while loading: ' + script.name)
+    _modules[script] = identity, module
     return module
 
 
-def reports(task):
+pc = helper('qa-explore/scripts/plan_check.py')
+oq = helper('qa-explore/scripts/questions.py')
+audit = helper('qa-explore/scripts/preflight.py')
+
+
+def show_path(state, name):
+    """Only offer simple relative paths inside T. Other names still work with fresh Verify."""
+    rel = Path(name)
+    if (not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_./ -]*\.json", name)
+            or rel.as_posix() != name or any(p in pc.SKIP_DIRS or p == '..' or pc.hidden_file(p) for p in rel.parts)):
+        return None
+    return local(Path(state['task']) / rel)
+
+
+def show_token(state, name, checksum):
+    binding = [state["module"], state["change"], state["state_id"], name, checksum]
+    return hashlib.sha256(json.dumps(binding).encode()).hexdigest() + ":" + name
+
+
+def show_reference(body):
+    lines = [line[9:] for line in body.splitlines() if line.startswith('qa-show: ')]
+    if len(lines) == 1:
+        checksum, _, name = lines[0].partition(':')
+        if re.fullmatch('[a-f0-9]{64}', checksum) and name:
+            return name, checksum
+    return None, None
+
+
+def show_candidate(state, inventory, reference):
+    """A hint for Verify only. A missing or stale hint never revokes a review."""
+    if (state.get("route", {}).get("action") not in ("qa-verify", "inspect-verify")
+            or "tests" not in state["current"] or state["reports"]["tests"]["result"] != "ok"
+            or state["reports"]["apply"]["result"] != "done" or state["questions"]["block_archive"]):
+        return None
+    try:
+        name, checksum = reference
+        path = show_path(state, name)
+        if not path or not path.is_file() or not 0 < path.stat().st_size <= 64 * 1024**2:
+            return None
+        stamp = path.stat().st_mtime_ns
+        root, prefix = Path(state["module"]), pc.scope(state["change"])
+        if any((root / p).stat().st_mtime_ns > stamp for p in inventory if spec_input(p, prefix)):
+            return None
+        if pc.digest(path) == checksum:
+            return name
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def spec_input(path, prefix):
+    return path != prefix + "tasks.md" and (path.startswith((prefix, "openspec/specs/"))
+            or path in ("openspec/config.yaml", "openspec/config.yml"))
+
+
+def start_proof(path, body, plan_digest, snapshot):
+    """Bind the recorded consent, its plan and exact pre-edit snapshot to this start."""
+    return fingerprint([path.name, body.rstrip("\n"), plan_digest, pc.digest(local(snapshot))])
+
+
+def reports(task, history=None, *, context=None):
     last, chain = 0, {}
     if task.exists():
         entries = []
@@ -58,23 +148,130 @@ def reports(task):
             if seq <= last or not local(p).is_file():
                 raise ValueError('Conflicting report number or path: ' + str(p))
             last, role = seq, m[2]
+            if history is not None:
+                history.setdefault(role, []).append((seq, p))
             for key in ROLES[ROLES.index(role):]:
                 chain.pop(key, None)
             chain[role] = dict(path=str(p), plan=m[3], files=m[4], state=m[5])
         for role, row in chain.items():
-            with Path(row['path']).open(encoding='utf-8') as f:
-                verdict = f.readline(128).strip()
-                if verdict not in VERDICTS[role] or not any(line.strip() for line in f):
-                    raise ValueError('Incomplete report: ' + row['path'])
-                row['result'] = verdict
-            if role in ('plan', 'tests') and 'qa-proof: ' in Path(row['path']).read_text(encoding='utf-8'):
-                proof = helper('test-review/scripts/review_scope.py').receipt(Path(row['path']))
-                if not proof or proof['result'] != verdict:
+            raw = Path(row['path']).read_bytes()
+            body = raw.decode('utf-8').replace('\r\n', '\n')
+            verdict, _, details = body.partition('\n')
+            if verdict.strip() not in VERDICTS[role] or not details.strip():
+                raise ValueError('Incomplete report: ' + row['path'])
+            row.update(result=verdict.strip(), digest=hashlib.sha256(raw).hexdigest())
+            if role == 'apply' and context is not None:
+                context['reference'] = show_reference(body)
+            if role == 'begin':
+                snapshot = task / ('before-' + Path(row['path']).stem + '.json')
+                body_text, marker, token = body.rstrip('\n').rpartition('\nbegin-proof: ')
+                approved = chain.get('plan', {})
+                try:
+                    row['verified_start'] = bool(marker and 'review_inputs' in approved
+                        and body_text.endswith('\nsnapshot: ' + snapshot.name)
+                        and token == start_proof(Path(row['path']), body_text, approved['digest'], snapshot))
+                except (OSError, ValueError, RuntimeError):
+                    row['verified_start'] = False
+            if role in ('plan', 'tests') and 'qa-proof: ' in body:
+                proof = helper('test-review/scripts/review_scope.py').receipt(Path(row['path']), body)
+                if not proof or proof['result'] != row['result']:
                     raise ValueError('Damaged review receipt')
+                if 'categories' in proof:
+                    row['categories'] = proof['categories']
+                anchor = proof.get('baseline')
+                if proof.get('mode') == 'focus' and anchor:
+                    name = anchor.get('name')
+                    parent = next((p for _, p, m in entries if p.name == name and m[2] == role), None)
+                    if not parent or pc.digest(local(parent)) != anchor.get('digest'):
+                        row['baseline_lost'] = True
+                        continue
+                if role == 'plan' and 'fixed' in proof:
+                    row['review_inputs'] = {k[3:]: v for k, v in proof['fixed'].items() if k.startswith('/T/')}
+                row['confirmed'] = bool(not proof.get('open') and (
+                    (role == 'plan' and 'review_inputs' in row and proof.get('plan_valid')
+                     and proof.get('coverage') in ('defined', 'discussion')) or
+                    (role == 'tests' and proof.get('verified') and proof.get('mutations')
+                     and proof.get('delivery') == chain.get('apply', {}).get('digest'))))
     return last, chain
 
 
-def inspect(root, change=None):
+def route(chain, current, questions, pid):
+    """Advice only. Never promote a report or make an outdated version current."""
+    def step(action, reason):
+        return dict(action=action, reason=reason)
+
+    plan = chain.get('plan', {})
+    verify = chain.get('verify', {})
+    if questions.get('incoming_answer'):
+        return step('qa-update', 'Сверьте T/answers.md с решением в design.md. Проверьте и отсутствие прежнего ответа.')
+    if questions.get('issues') or questions.get('pending'):
+        return step('qa-update', 'До ревью разберите новые вопросы или ошибки их оформления.')
+    if 'plan' not in current:
+        if plan and plan['plan'] != pid:
+            return step('review-plan', 'Версия плана изменилась. Сверить изменения и решения до ревью плана.')
+        if 'apply' in chain and 'begin' not in chain:
+            return step('check-apply', 'Есть отчёт Apply без начала для этой версии. Сверить снимок и согласование.')
+        if plan:
+            return step('review-plan', 'Изменились файлы до начала работ или Verify запросил проверку плана.')
+        return step('review-plan', 'Для этой версии нет независимого ревью плана.')
+    if plan['result'] != 'ok':
+        groups = plan.get('categories', {})
+        if groups.get('unclassified'):
+            return step('inspect-findings', 'По старому отчёту определи адресата каждого замечания до правок.')
+        if groups.get('team_decision') and not any(groups.get(k) for k in ('plan_fixes', 'evidence', 'unclassified')):
+            return step('team-decision', 'Собрать решения команды до изменения плана.')
+        return step('qa-update', 'План не принят. Разобрать открытые замечания и ограничения.')
+    if 'begin' not in current:
+        if 'apply' in chain or 'begin' in chain:
+            return step('check-apply', 'Нет связанного начала Apply. Проверить объём и согласование, не восстанавливать согласие задним числом.')
+        return step('qa-apply', 'План принят. До записи согласовать объём и зафиксировать начало.')
+    if 'apply' not in current:
+        # A file edit does not resolve a plan defect or supply an outstanding team decision.
+        prior = chain.get('tests', {})
+        groups = prior.get('categories', {})
+        if prior.get('plan') == pid and prior.get('result') in ('changes', 'limited'):
+            if groups.get('plan_fixes'):
+                return step('qa-update', 'Есть незакрытые замечания к контракту. Сверьте план до реализации.')
+            if groups.get('team_decision') and not any(groups.get(name) for name in
+                    ('test_fixes', 'evidence', 'unclassified')):
+                return step('team-decision', 'Сверьте изменения и получите недостающие решения команды.')
+        if 'apply' in chain:
+            return step('qa-apply', 'После сдачи изменились файлы или отметки. Сверить с исходным снимком.')
+        return step('qa-apply', 'Начало есть, отчёт Apply ещё не сдан. Продолжить по журналу.')
+    if 'tests' not in current:
+        return step('review-tests', 'Есть актуальный Apply. Требуется независимая проверка тестов.')
+    tests = chain['tests']
+    if tests['result'] != 'ok':
+        groups = tests.get('categories', {})
+        if not any(groups.values()) or groups.get('unclassified'):
+            return step('inspect-findings', 'По отчёту нужно определить, кому адресованы замечания.')
+        if groups.get('plan_fixes'):
+            return step('qa-update', 'Нужны исправления контракта.')
+        if groups.get('test_fixes'):
+            return step('qa-apply', 'Исправить замечания к тестам в согласованном объёме.')
+        if groups.get('evidence'):
+            return step('collect-evidence', 'Дополните только недостающие данные после сверки разрешений. Если они недоступны, можно оценить готовность к обсуждению через qa-verify.')
+        if 'verify' not in current:
+            return step('qa-verify', 'Правок тестов нет. Оценить возможность обсуждения с ограничениями.')
+        return step('team-decision', 'Нужны решения команды. Тесты без новых фактов не переписывать.')
+    if 'verify' not in current and chain['apply']['result'] == 'partial':
+        return step('collect-evidence', 'При наличии новых данных дополните частичную сдачу. Для обсуждения ограничений доступен qa-verify.')
+    if 'verify' not in current:
+        return step('qa-verify', 'Сверить актуальные результаты и готовность к обсуждению.')
+    if verify['result'] == 'final':
+        return step('complete', 'Проверка завершена. Архив только по отдельному запросу.')
+    if questions['open'] and verify['result'] == 'discussion':
+        return step('team-decision', 'Собрать ответы на открытые вопросы одним списком.')
+    if chain['apply']['result'] == 'partial' and verify['result'] == 'discussion':
+        return step('collect-evidence', 'При наличии новых доказательств дополнить частичную сдачу. Не повторять принятые проверки без оснований.')
+    return step('inspect-verify', 'Разобрать ограничения Verify до следующего этапа.')
+
+
+def delivery_key(state):
+    return fingerprint([state['next']['apply'], state['reports'], state['questions']])
+
+
+def locate(root, change=None):
     if root == root.parent or not root.is_dir():
         raise ValueError('Specify one module directory')
     package = local(root / 'package.json')
@@ -114,12 +311,56 @@ def inspect(root, change=None):
     if not all(local(folder / f).is_file() for f in required) or not (
             skip or any(local(folder / 'specs').glob('**/spec.md'))):
         return dict(base, review_mode='incomplete')
-    inventory = pc.inventory(root)['files']
-    pid = pc.plan_id(root, change)
+    return base
+
+
+def update_path(task, sid, start):
+    return local(task / 'stage-times' / ('update-' + sid + '-' + start['digest'][:16] + '.json'))
+
+
+def checked_update(task, pid, start, sid):
+    path = update_path(task, sid, start)
+    if not path.is_file():
+        return False
+    data = json.loads(path.read_text(encoding='utf-8'))
+    return (data.get('stage') == 'update' and data.get('plan') == pid
+            and data.get('begin') == start['digest'] and data.get('state') == sid)
+
+
+def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, history=None, for_chat=False):
+    base = locate(root, change)
+    if "review_mode" in base:
+        return base
+    change = base["change"]
+    prefix = pc.scope(change)
+    folder, task = Path(base["directory"]), Path(base["task"])
+    snapshot = pc.inventory(root, contracts=capture_snapshot is not None)
+    inventory = snapshot['files']
+    if capture_snapshot is not None:
+        capture_snapshot.update(snapshot)
+    if capture_files is not None:
+        capture_files.update(inventory)
+    pid = pc.plan_id(root, change, inventory)
     base['questions'] = oq.inspect_questions(folder, task)
     fid = fingerprint([str(root), {p: d for p, d in inventory.items() if not p.startswith(prefix)}])
     sid = fingerprint([pid, fid, inventory[prefix + 'tasks.md']])
-    last, chain = reports(task)
+    if for_chat and history is None:
+        history = {}
+    context = {} if for_chat else None
+    last, chain = reports(task, history, context=context)
+    plan = chain.get('plan', {})
+    start = chain.get('begin', {})
+    approved = plan.get('review_inputs', {}) if plan.get('plan') == pid else {}
+    answer = local(task / 'answers.md')
+    if (pc.digest(answer) if answer.is_file() else None) != approved.get('answers.md'):
+        base['questions'].update(pending=True, incoming_answer=True, block_archive=True)
+    if answer.exists() and not answer.is_file():
+        raise ValueError('Expected an ordinary answers.md')
+    inputs = local(task / 'inputs.md')
+    source_drift = (plan.get('plan') == pid and 'review_inputs' in plan and
+                    (pc.digest(inputs) if inputs.exists() else None) != approved.get('inputs.md'))
+    if start and start['plan'] != pid and not checked_update(task, pid, start, sid):
+        base['needs_update'] = True
     paths = {r: str(task / f'{last+1:04d}-{r}-{pid}-{fid}-{sid}.md') for r in ROLES}
     current = []
     for role in ROLES:
@@ -128,27 +369,36 @@ def inspect(root, change=None):
             break
         if role in ('apply', 'tests', 'verify') and row['state'] != sid:
             break
+        if row.get('baseline_lost'):
+            break
+        if role in ('plan', 'tests') and row['result'] == 'ok' and not row.get('confirmed'):
+            break
         if role == 'plan' and row['files'] != fid and (
                 'begin' not in chain or chain['begin']['files'] != row['files']
                 or chain['begin']['plan'] != pid):
             break
+        if role == 'plan' and source_drift:
+            break
+        if role == 'plan' and not start and row['state'] != sid:
+            break
         if role == 'begin' and (row['files'] != chain['plan']['files']
-                                or chain['plan']['result'] != 'ok'):
+                                or chain['plan']['result'] != 'ok'
+                                or not row.get('verified_start')):
             break
         if role == 'verify' and row['result'] == 'final':
             if (base['questions']['block_archive'] or chain['apply']['result'] != 'done'
                     or chain['tests']['result'] != 'ok'):
                 break
-            gate = helper('unit-tests/scripts/coverage_gate.py').check(base, inventory)
-            claims = [line for line in Path(row['path']).read_text(encoding='utf-8').splitlines()
-                      if line.startswith('coverage-receipt:')]
-            if gate['status'] != 'ok' or claims != ['coverage-receipt: ' + gate['receipt']]:
-                base['coverage'] = gate['status'] if gate['status'] != 'ok' else 'stale-receipt'
-                break
             try:
                 evidence = helper('unit-tests/scripts/verify_evidence.py')
                 check = dict(base, reports=chain, files_id=fid, plan_id=pid, state_id=sid, current=current)
-                if not evidence.current(check, Path(row['path']).read_text(encoding='utf-8')):
+                report = local(Path(row['path']))
+                body = report.read_text(encoding='utf-8')
+                issue = evidence.final_issue(check, body, inventory=inventory)
+                if issue:
+                    base.update(issue)
+                    break
+                if local(report).read_text(encoding='utf-8') != body:
                     base['evidence'] = 'stale'
                     break
             except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError, RuntimeError, OverflowError):
@@ -158,32 +408,88 @@ def inspect(root, change=None):
     # A previous review may have been readable but not demonstrably independent.
     # A request to recheck only narrows the work allowed by existing evidence.
     verify = chain.get('verify', {})
-    if verify.get('state') == sid and verify.get('result') == 'review-plan':
+    # reports() evicts a recall when its replacement review is published.
+    # A test edit is not a new independent review of the plan.
+    if verify.get('result') == 'review-plan':
         current = []
-    elif verify.get('state') == sid and verify.get('result') == 'review-tests':
+    elif verify.get('result') == 'review-tests':
         current = [role for role in current if role not in ('tests', 'verify')]
     mode = 'tests' if 'apply' in current else 'resume-apply' if 'begin' in current else 'plan'
-    return dict(base, plan_id=pid, files_id=fid, state_id=sid, review_mode=mode,
-                current=current, reports=chain, next=paths)
+    state = dict(base, plan_id=pid, files_id=fid, state_id=sid, review_mode=mode,
+                 current=current, reports=chain, next=paths, route=route(chain, current, base['questions'], pid))
+    if base.get('needs_update'):
+        state['route'] = dict(action='qa-update', reason='После начала Apply изменился план. Сверьте diff и сдайте Update со снимком до нового ревью.')
+    elif (plan.get('plan') == pid and plan.get('result') == 'ok' and not plan.get('confirmed')
+          and not base['questions']['pending'] and not base['questions']['issues']):
+        state['route'] = dict(action='check-apply' if start or chain.get('apply') else 'review-plan',
+                              reason='Заключение по плану не подтверждено. Восстановите оригинал или проведите полное независимое ревью плана.')
+    elif source_drift and not base['questions']['pending']:
+        state['route'] = dict(action='review-plan', reason='Изменились источники в T/inputs.md. Восстановите их или проверьте актуальную версию плана.')
+    elif state['route']['action'] == 'check-apply' and start and not start.get('verified_start'):
+        state['route']['reason'] = 'Начало или снимок не подтверждены. Восстановите исходные файлы или проверьте план заново.'
+    if 'begin' in current:
+        key = delivery_key(state)
+        state['delivery'] = dict(key=key, draft=str(task / ('apply-draft-' + key + '.md')))
+    if for_chat and 'tests' not in chain and history.get('tests'):
+        # A new plan supersedes readiness, but cannot close the old reviewer's IDs.
+        review = helper('test-review/scripts/review_scope.py')
+        previous = history['tests'][-1][1]
+        proof = review.receipt(previous)
+        if not proof:
+            proof = dict(open=review.unresolved(history['tests']))
+        if proof.get('open'):
+            state['pending_tests'] = dict(path=str(previous), categories=review.groups(proof))
+    if context and context["reference"][0]:
+        candidate = show_candidate(state, inventory, context["reference"])
+        if candidate:
+            state["show_candidate"] = candidate
+    return state
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--module', type=Path, default=Path.cwd())
-    parser.add_argument('--change')
-    parser.add_argument('--workspace', type=Path, help='Explicitly permitted workspace containing the module')
-    args = parser.parse_args()
-    module = args.module.resolve(strict=True)
+def expect(state, expected, plan_id=None):
+    if plan_id and state.get('plan_id') != plan_id:
+        raise ValueError('Версия плана изменилась. Проверьте diff до продолжения Apply.')
+    if not expected:
+        return
+    if state.get('needs_update') or state.get('questions', {}).get('pending') or state.get('questions', {}).get('issues'):
+        raise ValueError('qa-update. ' + state['route']['reason'])
+    ready = ('begin' in state.get('current', ()) if expected == 'begin' else
+             state['review_mode'] == expected)
+    if not ready:
+        reason = state.get('route', {}).get('reason', 'Проверьте модуль и активное изменение.')
+        raise ValueError(f"Expected {expected}, got {state['review_mode']}. {reason}")
+    if expected == 'begin':
+        lint = helper('qa-explore/scripts/plan_lint.py').check(Path(state['module']), state['change'])
+        if lint['status'] != 'ok':
+            raise ValueError('Проверьте план до Apply. ' + ' | '.join(lint['issues']))
+
+
+def preflight(module, workspace=None):
     roots = [module]
-    if args.workspace:
-        workspace = args.workspace.resolve(strict=True)
+    if workspace:
+        workspace = workspace.resolve(strict=True)
         if workspace != module and workspace not in module.parents:
             raise ValueError('Workspace does not contain the module')
         roots.append(workspace)
-    state = inspect(module, args.change)
     managed = Path.home().resolve() / '.gigacode' / 'skills'
-    personal = source.parents[2] == managed
-    state['preflight'] = audit.Audit().inspect(managed, roots, personal=personal)
+    return audit.Audit().inspect(managed, roots, personal=source.parents[2] == managed)
+
+
+def main():
+    started = int(time.time())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--module', type=Path, default=Path.cwd())
+    parser.add_argument('--change')
+    parser.add_argument('--expect', choices=('begin', 'plan', 'tests'))
+    parser.add_argument('--plan-id', help='Expected plan_id from the approved version')
+    parser.add_argument('--workspace', type=Path, help='Explicitly permitted workspace containing the module')
+    args = parser.parse_args()
+    module = args.module.resolve(strict=True)
+    state = inspect(module, args.change, for_chat=True)
+    expect(state, args.expect, args.plan_id)
+    state['started'] = started
+    if not args.expect or args.workspace:
+        state['preflight'] = preflight(module, args.workspace)
     print(json.dumps(state, ensure_ascii=False, indent=2))
 
 

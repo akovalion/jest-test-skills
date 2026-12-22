@@ -85,20 +85,41 @@ def journal(task, text):
         os.fsync(out.fileno())
 
 
-def exchange(path, slot):
-    """Atomic exchange. Keep both versions even if a writer raced our last check."""
+def rename_atomic(path, slot, *, swap):
+    """Exchange existing files or publish exclusively, never replace a concurrent writer."""
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     left, right = os.fsencode(path), os.fsencode(slot)
     if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
-        result = libc.renamex_np(left, right, 2)  # RENAME_SWAP
+        result = libc.renamex_np(left, right, 2 if swap else 4)  # RENAME_SWAP / RENAME_EXCL
     elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, left, -100, right, 2)  # AT_FDCWD, RENAME_EXCHANGE
+        result = libc.renameat2(-100, left, -100, right, 2 if swap else 1)  # EXCHANGE / NOREPLACE
     else:
-        raise ValueError("This platform needs manual mutation checks")
+        raise ValueError("Atomic file operations unavailable on this platform")
     if result:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
+
+
+def exchange(path, slot):
+    rename_atomic(path, slot, swap=True)
+
+
+def promote(draft, path, body, suffix):
+    """Keep the original draft and its receipt together as one numbered report."""
+    require(draft.parent == path.parent and not local(path).exists(), "Report already exists")
+    with file(draft).open("r+b") as stream:
+        info = os.fstat(stream.fileno())
+        raw = stream.read().decode("utf-8").replace("\r\n", "\n")
+        require(raw == body and info.st_nlink == 1 and os.path.samestat(info, file(draft).stat()),
+                "Draft changed during submission")
+        line = "" if raw.endswith("\n") else "\n"
+        stream.write((line + suffix).encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+        require(os.path.samestat(info, file(draft).stat())
+                and draft.read_text(encoding="utf-8") == raw + line + suffix, "Check the interrupted draft")
+        rename_atomic(draft, path, swap=False)
 
 
 def prepare_slot(path, slot, data):
@@ -197,16 +218,17 @@ def backups(state, group):
     after = before.replace(old, new, 1)
     directory = folder(task, "mutation-backup", uuid.uuid4().hex, create=True)
     put(directory / "source.orig", before)
-    put(directory / "source.mutant", after)
     put(directory / "targets.json", group["targets"])
-    prepare_slot(path, directory / "exchange", after)
+    # While the mutant is live, the slot holds the displaced original inode.
+    # The independent source.orig never moves. After restoration the slot IS the evidence.
+    prepare_slot(path, directory / "source.mutant", after)
     meta = dict(module=str(root), change=state["change"], plan=state["plan_id"], id=directory.name,
-                source=group["source"], original=sha(before), mutant=sha(after))
+                source=group["source"], original=sha(before), mutant=sha(after), shared_slot=True)
     put(directory / "meta.json", meta)
     return directory, meta
 
 
-def snapshot(state, meta):
+def snapshot(state, meta, *, restoring=False):
     require(meta["module"] == state["module"] and meta["change"] == state["change"]
             and meta["plan"] == state["plan_id"], "Other module or plan")
     task = Path(state["task"])
@@ -214,6 +236,9 @@ def snapshot(state, meta):
     path = child(Path(state["module"]), meta["source"])
     original = file(base / "source.orig").read_bytes()
     mutant = file(base / "source.mutant").read_bytes()
+    if restoring and meta.get("shared_slot") and mutant == original:
+        mutant = path.read_bytes()
+        require(sha(mutant) == meta["mutant"], "Unexpected edit, refusing restoration. Preserve file and inspect the diff")
     require(sha(original) == meta["original"] and sha(mutant) == meta["mutant"] and original != mutant,
             "Damaged backup or mutant")
     return path, original, mutant
@@ -223,13 +248,18 @@ def marker(meta):
     return " | ".join(("M-" + meta["id"], meta["source"], key(meta)))
 
 
+def slot_for(task, meta):
+    # Interrupted runs created by earlier kits used a separate exchange file.
+    return folder(task, "mutation-backup", meta["id"]) / ("source.mutant" if meta.get("shared_slot") else "exchange")
+
+
 def restore(state, meta, recovery=False):
     task = Path(state["task"])
-    path, original, mutant = snapshot(state, meta)
+    path, original, mutant = snapshot(state, meta, restoring=True)
     now = path.read_bytes()
     require(now in (original, mutant), "Unexpected edit, refusing restoration. Preserve file and inspect the diff")
     if now == mutant:
-        slot = folder(task, "mutation-backup", meta["id"]) / "exchange"
+        slot = slot_for(task, meta)
         replace(path, mutant, original, slot)
     require(file(path).read_bytes() == original, "Restoration failed")
     journal(task, "СНЯТА | " + marker(meta) + (" | прерывание, без зачёта" if recovery else ""))
@@ -256,7 +286,7 @@ def mutated(state, meta):
     journal(Path(state["task"]), "АКТИВНА | " + marker(meta))
     try:
         with critical():
-            slot = folder(Path(state["task"]), "mutation-backup", meta["id"]) / "exchange"
+            slot = slot_for(Path(state["task"]), meta)
             replace(path, original, mutant, slot)
         require(file(path).read_bytes() == mutant, "Unexpected mutation diff")
         yield
@@ -280,28 +310,29 @@ def dependency_hash(root):
     """Hash installed content once per boundary, never just the version in package.json."""
     base = local(root / "node_modules")
     items = {}
-    for folder, dirs, files in os.walk(base, onerror=raise_error):
-        for name in dirs + files:
-            path = Path(folder) / name
-            if path.is_symlink():
-                require(base in path.resolve(strict=True).parents, "External dependency. Use individual checks")
-                value = "link:" + os.readlink(path)
-            elif path.is_dir():
-                continue
-            else:
-                require(path.is_file(), "Unexpected dependency file")
-                value = digest_file(path)
-            items[str(path.relative_to(base))] = value
+    pending = [(base, "")]
+    while pending:
+        folder, prefix = pending.pop()
+        # Reuse the directory entry's type within this walk. Hash every file again
+        # at the next boundary, even when its size and timestamp are unchanged.
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = prefix + entry.name
+                if entry.is_symlink():
+                    require(base in Path(entry.path).resolve(strict=True).parents,
+                            "External dependency. Use individual checks")
+                    items[name] = "link:" + os.readlink(entry)
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append((entry.path, name + os.sep))
+                else:
+                    require(entry.is_file(follow_symlinks=False), "Unexpected dependency file")
+                    items[name] = digest_file(entry)
     return key(items)
-
-
-def raise_error(error):
-    raise error
 
 
 def digest_file(path):
     result = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open(path, "rb") as stream:
         for chunk in iter(lambda: stream.read(524288), b""):
             result.update(chunk)
     return result.hexdigest()
@@ -316,47 +347,89 @@ def runtime(root):
                 [digest_file(file(p)) for p in helpers]])
 
 
-def latest_run(task, begin):
+def read_journal(task):
     log = local(task / "mutations.md")
-    if not log.exists():
-        return None
-    for line in reversed(file(log).read_text(encoding="utf-8").splitlines()):
-        if line.startswith("QM-START | " + begin + " | "):
-            raise ValueError("Latest batch did not complete. Resolve the cause and run again")
-        if line.startswith("QM-RUN | "):
+    return file(log).read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def batch_scope(task, begin, *, journal_lines=None):
+    """Include interrupted attempts. A retry must cover the whole approved series."""
+    if journal_lines is None:
+        journal_lines = read_journal(task)
+    ids, started, completed = set(), None, None
+    known = set()
+    for line in journal_lines:
+        if line.startswith("QM-START | "):
+            fields = line.split(" | ")
+            require(len(fields) in (3, 4) and re.fullmatch(r"[a-f0-9]{32}", fields[2])
+                    and fields[2] not in known, "Invalid or duplicate batch start")
+            known.add(fields[2])
+        if line.startswith("QM-SCOPE | " + begin + " | "):
+            ids.update(line.split(" | ")[-1].split(","))
+        elif line.startswith("QM-START | " + begin + " | "):
+            started, completed = fields[2], None
+            if len(fields) == 4:
+                ids.update(fields[3].split(","))
+            else:
+                # Legacy starts have no target list. Read the stored plan, never the editable draft.
+                spec = load(folder(task, "mutation-runs", started) / "plan.json")
+                targets = {t["task"] for group in spec["groups"] for t in group["targets"]}
+                require(targets, "Missing original batch targets")
+                ids.update(targets)
+        elif line.startswith("QM-RUN | "):
             _, identifier, digest = line.split(" | ")
-            result = load(folder(task, "mutation-runs", identifier) / "result.json")
-            require(key(result) == digest and result["id"] == identifier, "Damaged batch result")
-            if result.get("begin") == begin:
-                return identifier
-    return None
+            require(identifier in known, "Orphan batch result. Inspect mutations.md")
+            if started == identifier:
+                require(completed is None, "Duplicate batch completion")
+                completed = digest
+    require(all(re.fullmatch(r"\d+(?:\.\d+)*", target) for target in ids), "Invalid batch targets")
+    return ids, started, completed
 
 
 def required_tasks(task, begin):
-    log = local(task / "mutations.md")
-    if not log.exists():
-        return set()
-    ids = set()
-    for line in file(log).read_text(encoding="utf-8").splitlines():
-        if line.startswith("QM-SCOPE | " + begin + " | "):
-            ids.update(line.split(" | ")[-1].split(","))
-    return ids
+    return batch_scope(task, begin)[0]
 
 
-def delivery(state, checked_packaging_files=None):
+def latest_result(task, begin, *, manual=(), journal_lines=None):
+    ids, started, completed = batch_scope(task, begin, journal_lines=journal_lines)
+    if not started:
+        require(not ids, "Missing batch start for accepted targets")
+        return None
+    if not completed and ids and ids <= set(manual):
+        return None  # The failed series itself receives no credit.
+    require(completed, "Latest batch did not complete. Check mutations.md and restoration, then "
+            "preview all targets again or verify these tasks individually: " + ", ".join(sorted(ids - set(manual))))
+    result = load(folder(task, "mutation-runs", started) / "result.json")
+    require(key(result) == completed and result["id"] == started and result["begin"] == begin,
+            "Damaged batch result")
+    require(ids <= set(result["lines"]) | set(result.get("individual", [])), "Incomplete batch scope")
+    return result
+
+
+def latest_run(task, begin):
+    result = latest_result(task, begin)
+    return result["id"] if result else None
+
+
+def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, journal_lines=None, body=None):
     """Recheck journal bindings and raw evidence without invoking Jest or writing to T."""
     task = Path(state["task"])
     reports = state["reports"]
-    latest = latest_run(task, Path(reports["begin"]["path"]).name)
-    body = file(Path(reports["apply"]["path"])).read_text(encoding="utf-8")
+    log = read_journal(task) if journal_lines is None else journal_lines
+    result = latest_result(task, Path(reports["begin"]["path"]).name, manual=manual, journal_lines=log)
+    latest = result["id"] if result else None
+    if body is None:
+        body = file(Path(reports["apply"]["path"])).read_text(encoding="utf-8")
     rows = [line for line in body.splitlines() if line.startswith("qa-batch:")]
     if latest is None and not rows:
         return  # v3 handoff or a fully manual mutation review
     require(latest and rows == ["qa-batch: " + latest], "Current Apply needs its latest qa-batch")
     run = folder(task, "mutation-runs", latest)
-    result, notes = load(run / "result.json"), load(run / "assessment.json")
-    require(required_tasks(task, result["begin"]).issubset(result["lines"]), "Incomplete batch scope")
-    require(runtime(Path(state["module"])) == result["runtime"], "Node, environment or dependencies changed")
+    notes = load(run / "assessment.json")
+    missing = set(result.get("individual", [])) - set(manual)
+    require(not missing, "Missing individual evidence: " + ", ".join(sorted(missing)))
+    measured = runtime(Path(state["module"]))
+    require(measured == result["runtime"], "Node, environment or dependencies changed")
     require((result["files"] == state["files_id"] or
              (checked_packaging_files is not None and result["files"] == checked_packaging_files))
             and result["contract"] == state["plan_id"],
@@ -365,8 +438,11 @@ def delivery(state, checked_packaging_files=None):
     for label, index in result["lines"].items():
         require(0 <= index < len(tasks) and re.match(r"^\s*[-+*]\s+\[[xX]\]\s+" +
                 re.escape(label) + r"[.)]?\s", tasks[index]), "Unverified checkbox: " + label)
-    log = file(task / "mutations.md").read_text(encoding="utf-8").splitlines()
     require("QM-ACCEPT | " + latest + " | " + key([result, notes]) in log, "Unconfirmed assessment")
+    if assess is not None:
+        # The strict semantic check also reads the original reports and stored metadata.
+        require(set(assess(run, result, measured)["tasks"]) == set(result["lines"]), "Accepted tasks differ")
+        return result
     require(key(load(run / "plan.json")) == result["plan"], "Batch plan changed")
     for entry in result["evidence"]:
         directory = folder(task, "mutation-backup", entry["id"])
@@ -385,3 +461,4 @@ def delivery(state, checked_packaging_files=None):
             require(sha(file(directory / (phase + ".json")).read_bytes()) == digest, "Changed Jest evidence")
         for name, field in (("source.orig", "original_sha256"), ("source.mutant", "mutant_sha256")):
             require(sha(file(directory / name).read_bytes()) == facts[field], "Changed mutation source")
+    return result

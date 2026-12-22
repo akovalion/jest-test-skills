@@ -11,11 +11,21 @@
 Коды: 0 - сверка прошла, 1 - пробел, известный баг или ошибка прогона, 2 - неверный вход.
 """
 import argparse
+import hashlib
 from pathlib import Path
 import re
 import json
 import sys
+
+sys.dont_write_bytecode = True
 import unicodedata
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate key in OpenSpec or Jest JSON")
+    return result
 
 
 def norm(text):
@@ -66,36 +76,49 @@ def read_run(path):
     """Jest 27 needs the bound, per-suite observations from --suite-evidence."""
     path = Path(path).absolute()
     if path.parent.parent.name != "suite-runs":
-        return json.loads(path.read_text(encoding="utf-8"))
-    import importlib.util
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     import hashlib
+    stamp = path.parent / "measurements.json"
+    if path.resolve() != path or stamp.resolve() != stamp or not path.is_file() or not stamp.is_file():
+        raise ValueError("Invalid evidence file")
+    raw = path.read_bytes()
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    observations(path, data, hashlib.sha256(raw).hexdigest(),
+                 json.loads(stamp.read_text(encoding="utf-8"), object_pairs_hook=unique_fields))
+    return data
+
+
+def observations(path, data, checksum, stamp):
+    """Check all per-suite Jest 27 files against the already read run and receipt."""
+    import importlib.util
     script = Path(__file__).resolve().parents[2] / "qa-apply/scripts/circus27.py"
     if script.resolve() != script or not re.fullmatch(r"[a-f0-9]{32}", path.parent.name):
         raise ValueError("Invalid suite evidence path")
-    spec = importlib.util.spec_from_file_location("circus27", script)
-    adapter = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(adapter)
-    hashes = {}
+    if "handoff" in globals():
+        adapter = handoff.helper("qa-apply/scripts/circus27.py")
+    else:
+        spec = importlib.util.spec_from_file_location("circus27", script)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+    hashes = {path.name: checksum}
 
     def require(ok, message):
         if not ok:
             raise ValueError(message)
 
     def read(file):
-        require(file.resolve() == file and file.is_file(), "Invalid evidence file")
+        require(file.resolve() == file and file.is_file(), "Missing or unsafe Jest evidence: " + file.name)
         raw = file.read_bytes()
         hashes[file.name] = hashlib.sha256(raw).hexdigest()
-        return json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
 
-    data = read(path)
     require(path.name in ("unit.json", "integration.json"), "Unknown suite level")
     for suite in data["testResults"]:
         prefix = path.name + "." + hashlib.sha256(suite["name"].encode()).hexdigest()
         adapter.merge(require, suite, read(path.parent / (prefix + ".circus.json")),
                       read(path.parent / (prefix + ".assertions.json")))
     expected = dict(level=path.stem, version=1, artifacts=dict(hashes))
-    require(read(path.parent / "measurements.json") == expected, "Jest observations changed")
-    return data
+    require(stamp == expected, "Jest observations changed")
 
 
 def tests_from_jest(data, report, number):
@@ -208,32 +231,37 @@ def evaluate(argv=None):
     parser.add_argument('--tasks', help='tasks.md с уровнями. Первый --jest для integration, второй для unit')
     parser.add_argument('--base-spec', action='append', default=[],
                         help='JSON основной возможности, повторить для каждой покрываемой возможности')
-    args = parser.parse_args(argv)
+    return compare(parser.parse_args(argv))
+
+
+def compare(args, *, emit=print, details=None):
+    """Use one scenario check for the original CLI and combined Apply validation."""
     if args.tasks and len(args.jest) != 2:
         raise ValueError('Для --tasks нужны два отчёта, сначала int, затем unit')
     try:
-        spec = json.load(open(args.openspec, encoding='utf-8'))
+        raw_spec = Path(args.openspec).read_bytes()
+        spec = json.loads(raw_spec.decode('utf-8'), object_pairs_hook=unique_fields)
     except (OSError, ValueError) as error:
-        print(f'Не прочитать входной файл: {error}')
+        emit(f'Не прочитать входной файл: {error}')
         return 2
     if not isinstance(spec, dict):
-        print('Не тот формат: нужен JSON-объект из openspec show --json и из jest --json')
+        emit('Не тот формат: нужен JSON-объект из openspec show --json и из jest --json')
         return 2
     runs = []
     for path in args.jest:
         try:
             data = read_run(path)
         except (OSError, ValueError) as error:
-            print(f'Не прочитать входной файл {path}: {error}')
+            emit(f'Не прочитать входной файл {path}: {error}')
             return 2
         if not isinstance(data, dict):
-            print(f'Не тот формат {path}: нужен JSON-объект из jest --json')
+            emit(f'Не тот формат {path}: нужен JSON-объект из jest --json')
             return 2
         runs.append(data)
 
     errors = [x.get('message', '') for x in spec.get('status') or [] if isinstance(x, dict) and x.get('severity') == 'error']
     if errors:
-        print('OpenSpec вернул ошибку вместо изменения: ' + '; '.join(errors))
+        emit('OpenSpec вернул ошибку вместо изменения: ' + '; '.join(errors))
         return 2
 
     scenarios, removed, renamed = read_openspec(spec)
@@ -242,7 +270,7 @@ def evaluate(argv=None):
     replaced = {(norm(c), norm(r)) for c, r, _ in scenarios + renamed}
     replaced.update((norm(c), norm(r)) for c, r in removed)
     for path in args.base_spec:
-        original = json.loads(Path(path).read_text(encoding='utf-8'))
+        original = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
         if (not original.get('requirements') or 'deltas' in original or not original.get('id')
                 or any(row.get('severity') == 'error' for row in original.get('status') or [])):
             raise ValueError('Нет данных основной спецификации в ' + path)
@@ -261,7 +289,7 @@ def evaluate(argv=None):
                 broken.append('Файл в нескольких наборах: ' + path)
             files.add(path)
     if not scenarios and not removed and not renamed:
-        print('В выводе OpenSpec нет сценариев (ADDED/MODIFIED или требований спецификации). '
+        emit('В выводе OpenSpec нет сценариев (ADDED/MODIFIED или требований спецификации). '
               'Проверь, что передан вывод openspec show <имя> --json, а не другой файл.')
         return 1
 
@@ -309,9 +337,9 @@ def evaluate(argv=None):
 
     def block(title, items):
         if items:
-            print(title)
+            emit(title)
             for item in items:
-                print(f'  - {item}')
+                emit(f'  - {item}')
 
     mismatches = list(task_problems(args.tasks, unique, mapped)) if args.tasks else []
     block('Ошибки или пересечения прогонов Jest, включая файлы, которые не запустились:', sorted(set(broken)))
@@ -326,15 +354,18 @@ def evaluate(argv=None):
     block('Тесты под требованием, но без такого сценария (переименован или лишний?):', extra)
     block('Тесты удалённого или переименованного требования (удалить, перенести по Migration или переименовать describe):', stale)
     block('Переименованные требования без MODIFIED под новым именем (сценарии не проверить - добавить MODIFIED со всеми сценариями):', renamed_without_scenarios)
-    print(f'Совпадений по именам с прошедшими тестами: {len(ok)} из {len(unique)}')
+    emit(f'Совпадений по именам с прошедшими тестами: {len(ok)} из {len(unique)}')
     if any((broken, dups, duplicates, mismatches, missing, outside, failed, skipped,
             stale, renamed_without_scenarios, extra, known_bugs)):
-        print('Сверка не пройдена. Условия выше требуют разбора.')
+        emit('Сверка не пройдена. Условия выше требуют разбора.')
         return 1
+    if details is not None:
+        details.update(count=len(unique), change=spec.get('id'), root=spec.get('root'), runs=runs,
+                       show_hash=hashlib.sha256(raw_spec).hexdigest())
     if not unique:
-        print('В изменении только REMOVED или RENAMED: сценариев для проверки нет, тестов удалённых требований не осталось')
+        emit('В изменении только REMOVED или RENAMED: сценариев для проверки нет, тестов удалённых требований не осталось')
     else:
-        print('Покрытие сценариев полное' + (', уровни и пути сверены' if args.tasks else ' по именам, уровни не проверены'))
+        emit('Покрытие сценариев полное' + (', уровни и пути сверены' if args.tasks else ' по именам, уровни не проверены'))
     return 0
 
 

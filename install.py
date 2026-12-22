@@ -26,6 +26,7 @@ preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
 NAMES = preflight.NAMES
 REFERENCES = {
+    "test-review": "implementation",
     "qa-explore": "flow quality",
     "qa-apply": "batch",
     "integration-tests": "assessment backend frontend implementation network postgres quick-routes recon review setup",
@@ -33,8 +34,8 @@ REFERENCES = {
                    "openspec openspec-checks patterns quick-routes recon review standard"),
 }
 SCRIPTS = {
-    "qa-explore": "handoff plan_check preflight questions selftest",
-    "unit-tests": "mutation_check selftest spec_coverage coverage_gate verify_evidence",
+    "qa-explore": "handoff plan_check plan_lint preflight questions workflow",
+    "unit-tests": "mutation_check spec_coverage coverage_gate verify_evidence",
     "qa-apply": "mutation_runner mutation_io circus27",
     "test-review": "review_scope",
 }
@@ -85,6 +86,12 @@ def plan():
         header = (src / "SKILL.md").read_text(encoding="utf-8").split("---\n", 2)
         require(len(header) == 3 and f"name: {name}" in header[1].splitlines(),
                 f"Проверь имя скилла в {src}")
+        values = header[1].splitlines()
+        require([v for v in values if v.startswith("disable-model-invocation:")] ==
+                ["disable-model-invocation: true"] and
+                not any(v.startswith("user-invocable:") for v in values) and
+                any(v.startswith("description: ") and v.split(":", 1)[1].strip() for v in values),
+                f"Проверь описание и явный вызов через /skills в {src}")
         required = {Path("SKILL.md")}
         required.update(Path("references", f"{f}.md") for f in REFERENCES.get(name, "").split())
         required.update(Path("scripts", f"{f}.py") for f in SCRIPTS.get(name, "").split())

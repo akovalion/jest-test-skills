@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Самопроверка spec_coverage.py. Запуск: python3 -I selftest.py"""
+"""Самопроверка spec_coverage.py. Запуск python3 -I tests/selftest_scenarios.py"""
 import contextlib
 import importlib.util
 import io
@@ -10,7 +10,7 @@ sys.dont_write_bytecode = True
 import tempfile
 import unicodedata
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'skills', 'unit-tests', 'scripts')
 spec = importlib.util.spec_from_file_location('spec_coverage', os.path.join(HERE, 'spec_coverage.py'))
 sc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sc)

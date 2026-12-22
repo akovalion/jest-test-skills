@@ -6,69 +6,116 @@
 
 Jest гоняет файлы параллельно в нескольких процессах; у каждого `JEST_WORKER_ID` (с 1; при `--runInBand` - 1). Своя база на воркер убирает гонки между файлами. Схема строится один раз в шаблоне, копии создаются `CREATE DATABASE ... TEMPLATE` за доли секунды. В репозитории уже есть своя изоляция - работать в ней; переделка - через аудит и с согласия пользователя.
 
+Используй этот пример только с разрешением на создание и очистку баз в выделенной локальной PostgreSQL. `TEST_DB_NAME` при необходимости задаёт префикс длиной до 16 символов. У каждого запуска свой случайный суффикс. Подготовка сначала создаёт новую базу без удаления прежней. При совпадении имён создание завершится ошибкой. Для очистки хранятся только имена и OID баз, которые создал этот запуск.
+
 ```js
-// test/integration/global-setup.js
+// test/integration/prepare-db.js
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Client } = require('pg');
 const { assertSafeDbUrl } = require('./db-safety');
 
-module.exports = async function globalSetup(globalConfig) {
-  const admin = assertSafeDbUrl(process.env.TEST_ADMIN_DATABASE_URL, { requireTestName: false });
-  // Своё имя для каждой копии репозитория: два клона или worktree не делят базы.
-  const base = process.env.TEST_DB_NAME || `app_test_${crypto.createHash('sha1').update(globalConfig.rootDir).digest('hex').slice(0, 8)}`;
-  const urlFor = (db) => { const u = new URL(admin); u.pathname = `/${db}`; return assertSafeDbUrl(u.toString()); };
-  const template = `${base}_template`;
-  const workers = Array.from({ length: globalConfig.maxWorkers }, (_, i) => `${base}_${i + 1}`);
-  [template, ...workers].forEach(urlFor); // все имена - через защиту до первого DROP
-
-  const adminClient = new Client({ connectionString: admin });
-  await adminClient.connect();
-  try {
-    // Замок на весь прогон: второй одновременный прогон с тем же base получит отказ до любого DROP.
-    const { rows: [{ locked }] } = await adminClient.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [base]);
-    if (!locked) throw new Error(`Базы ${base}_* заняты другим прогоном. Дождаться его конца; ничего не удалено`);
-    const busy = await adminClient.query('SELECT DISTINCT datname FROM pg_stat_activity WHERE datname = ANY($1)', [[template, ...workers]]);
-    if (busy.rows.length) throw new Error(`К базам подключены другие клиенты: ${busy.rows.map((r) => r.datname).join(', ')}. Закрыть их; ничего не удалено`);
-    await adminClient.query(`DROP DATABASE IF EXISTS "${template}"`);
-    await adminClient.query(`CREATE DATABASE "${template}"`);
-    const tpl = new Client({ connectionString: urlFor(template) });
-    await tpl.connect();
-    const dir = path.join(__dirname, '..', '..', 'migrations');
-    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
-      await tpl.query(fs.readFileSync(path.join(dir, file), 'utf8'));
-    }
-    const { rows: [{ n }] } = await tpl.query("SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')");
-    await tpl.end();
-    if (n === 0) throw new Error('Миграции не создали ни одной таблицы в шаблоне: проверить, куда на самом деле подключился инструмент миграций');
-    for (const db of workers) {
-      await adminClient.query(`DROP DATABASE IF EXISTS "${db}"`);
-      await adminClient.query(`CREATE DATABASE "${db}" TEMPLATE "${template}"`);
-    }
-  } catch (error) {
-    await adminClient.end(); // соединение закрыто - замок снят
-    throw error;
+module.exports = async function prepareDb({ rootDir, maxWorkers }, startContainer) {
+  if (globalThis.__TEST_DB_CLEANUP__ || process.env.TEST_DB_BASE !== undefined) {
+    throw new Error('Проверь, что предыдущий запуск завершён и TEST_DB_BASE не задан вручную');
   }
-  globalThis.__TEST_DB_LOCK__ = adminClient; // замок держится до globalTeardown
-  process.env.TEST_DB_BASE = base;
+  const prefix = process.env.TEST_DB_NAME || 'app';
+  if (!/^[a-z][a-z0-9_]{0,15}$/.test(prefix)) throw new Error('Недопустимый TEST_DB_NAME');
+  if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1) throw new Error('Проверь maxWorkers');
+  const base = `${prefix}_test_${crypto.randomBytes(12).toString('hex')}`;
+  const template = `${base}_template`;
+  const workers = Array.from({ length: maxWorkers }, (_, i) => `${base}_${i + 1}`);
+  const previous = process.env.TEST_ADMIN_DATABASE_URL;
+  const created = [];
+  let admin, container;
+
+  async function oidOf(name) {
+    const { rows } = await admin.query('SELECT oid FROM pg_database WHERE datname = $1', [name]);
+    if (rows.length !== 1 || !rows[0].oid) throw new Error(`Не подтверждена база ${name}`);
+    return rows[0].oid;
+  }
+
+  async function create(name, fromTemplate = false) {
+    const clause = fromTemplate ? ` TEMPLATE "${template}"` : '';
+    await admin.query(`CREATE DATABASE "${name}"${clause}`);
+    created.push({ name, oid: await oidOf(name) });
+  }
+
+  async function cleanup(cause) {
+    const errors = cause ? [cause] : [];
+    delete process.env.TEST_DB_BASE;
+    for (const { name, oid } of created.reverse()) {
+      try {
+        if (await oidOf(name) !== oid) throw new Error(`База ${name} изменилась, удаление отменено`);
+        await admin.query(`DROP DATABASE "${name}"`);
+      } catch (error) { errors.push(error); }
+    }
+    try { await admin?.end(); } catch (error) { errors.push(error); }
+    try { await container?.stop(); } catch (error) { errors.push(error); }
+    if (previous === undefined) delete process.env.TEST_ADMIN_DATABASE_URL;
+    else process.env.TEST_ADMIN_DATABASE_URL = previous;
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, 'Проверь подготовку и очистку тестовых БД');
+  }
+
+  try {
+    if (startContainer) {
+      container = await startContainer();
+      process.env.TEST_ADMIN_DATABASE_URL = container.getConnectionUri();
+    }
+    const url = assertSafeDbUrl(process.env.TEST_ADMIN_DATABASE_URL, { requireTestName: false });
+    const urlFor = (name) => {
+      const u = new URL(url);
+      u.pathname = `/${name}`;
+      return assertSafeDbUrl(u.toString());
+    };
+    [template, ...workers].forEach(urlFor);
+    admin = new Client({ connectionString: url });
+    await admin.connect();
+    const { rows } = await admin.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [rootDir]);
+    if (!rows[0].locked) throw new Error('В этой папке уже идёт прогон');
+    await create(template);
+    const tpl = new Client({ connectionString: urlFor(template) });
+    try {
+      await tpl.connect();
+      const dir = path.join(__dirname, '..', '..', 'migrations');
+      for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
+        await tpl.query(fs.readFileSync(path.join(dir, file), 'utf8'));
+      }
+      const { rows: [{ n }] } = await tpl.query("SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')");
+      if (n === 0) throw new Error('Миграции не создали таблицы в шаблоне');
+    } finally {
+      await tpl.end();
+    }
+    for (const db of workers) await create(db, true);
+    process.env.TEST_DB_BASE = base;
+    globalThis.__TEST_DB_CLEANUP__ = cleanup;
+  } catch (error) {
+    await cleanup(error);
+  }
 };
+```
+
+```js
+// test/integration/global-setup.js
+const prepareDb = require('./prepare-db');
+module.exports = (config) => prepareDb(config);
 ```
 
 ```js
 // test/integration/global-teardown.js
 module.exports = async function globalTeardown() {
-  await globalThis.__TEST_DB_LOCK__?.end(); // снять замок прогона
+  const cleanup = globalThis.__TEST_DB_CLEANUP__;
+  delete globalThis.__TEST_DB_CLEANUP__;
+  await cleanup?.();
 };
 ```
 
-- Переменные `process.env`, заданные в `globalSetup`, видны в воркерах. Объекты и соединения - нет: `globalSetup` работает в отдельном контексте, общие с `globalTeardown` только глобалы (`globalThis`).
-- Строку воркера даёт `workerDbUrl()` из `db-safety.js` (раздел 3): она собирается через `URL`, поэтому параметры админской строки (`?sslmode=disable`) не ломают имя базы.
-- **Два прогона одного набора одновременно не запускать.** Замок `pg_try_advisory_lock` держится весь прогон: второй прогон, запущенный хоть одновременно, хоть позже, останавливается с «заняты другим прогоном» до любого `DROP`. Проверка `pg_stat_activity` дополнительно ловит чужих клиентов в базах (открытый DBeaver, старый прогон без замка). `DROP DATABASE ... WITH (FORCE)` здесь не использовать: он обрывает соединения живого прогона. Соединения упавшего прогона PostgreSQL закрывает сам, замок снимается вместе с ними.
-- Шаблон не должен иметь открытых соединений в момент `CREATE DATABASE ... TEMPLATE` - поэтому клиент шаблона закрывается до копирования.
-- Миграции - продовым способом (раздел 6); проверка «в шаблоне есть таблицы» (в любой схеме, кроме системных) ловит миграции, ушедшие не в ту базу. Справочные данные (статусы, роли) - сидом в шаблон один раз.
-- Testcontainers (раздел 7): замок снимать до `container.stop()`.
-- `globalTeardown` может ещё удалять базы воркеров или оставлять их до следующего прогона для разбора - как решит команда.
+- Воркеры получают переменные окружения из globalSetup. Функция очистки доступна только в globalTeardown. При ошибке подготовки очистку выполняет сам prepareDb. При успехе globalTeardown забирает функцию один раз. До завершения тестов закрой клиентские пулы.
+- Не запускай параллельно два прогона одного набора. Замок на путь модуля держится на административном соединении до его закрытия. Для разных запусков используй независимые имена даже при одинаковом префиксе.
+- При отказе CREATE не удаляй базу с тем же именем. При смене OID, отсутствии подтверждения или подключённых клиентах разбери причину. Не применяй FORCE и не удаляй базы по маске. Проверка OID и DROP выполняются раздельно. Пример требует выделенной среды без посторонних изменений. После аварийного завершения процесса или потери соединения могут остаться базы. Перед отдельной очисткой подтверди их происхождение.
+- В примере используются SQL-файлы. Если в проекте другой инструмент миграций, примени раздел 6. Перед копированием шаблона заверши все подключения к нему.
 
 **Код приложения должен подключаться к базе воркера.** Фабрика с пулом параметром - как в `backend.md`. Приложение берёт БД из `process.env` (синглтон пула, Prisma, TypeORM в NestJS, `dotenv`) - переменные задать до импорта приложения:
 
@@ -118,24 +165,15 @@ process.env.DATABASE_URL = workerDbUrl();
 
 Источник - node.testcontainers.org, модуль PostgreSQL и раздел про среды выполнения.
 
+Для отдельного контейнера замени только global-setup.js из раздела 4. Подставь согласованную версию образа. Функция prepareDb из того же раздела отвечает за соединения и остановку контейнера при сбое после старта. Оставь общий global-teardown.js без дополнительного вызова stop().
+
 ```js
-// test/integration/global-setup.js - вместо TEST_ADMIN_DATABASE_URL из окружения
+// test/integration/global-setup.js
 const { PostgreSqlContainer } = require('@testcontainers/postgresql');
+const prepareDb = require('./prepare-db');
 
-module.exports = async function globalSetup(globalConfig) {
-  const container = await new PostgreSqlContainer('postgres:<мажорная версия прода>').start();
-  globalThis.__PG_CONTAINER__ = container; // для globalTeardown
-  process.env.TEST_ADMIN_DATABASE_URL = container.getConnectionUri();
-  // дальше - шаблон и базы воркеров, как в разделе 4
-};
-```
-
-```js
-// test/integration/global-teardown.js
-module.exports = async () => {
-  await globalThis.__TEST_DB_LOCK__?.end(); // сначала снять замок прогона (раздел 4)
-  await globalThis.__PG_CONTAINER__?.stop();
-};
+module.exports = (config) => prepareDb(config,
+  () => new PostgreSqlContainer('postgres:<мажорная версия прода>').start());
 ```
 
 - Методы контейнера: `getConnectionUri()`, `getHost()`, `getPort()`, `getDatabase()`, `getUsername()`, `getPassword()`; настройки - `.withDatabase()`, `.withUsername()`.
