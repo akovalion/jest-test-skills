@@ -62,7 +62,7 @@ class ReviewRoutes(unittest.TestCase):
             flow = review.handoff.helper("qa-explore/scripts/workflow.py")
             return flow.publish(self.root, None, role, name, flow.timing(None))
         if role == "apply" and "begin" in self.state()["current"] and "qa-batch:" not in text:
-            text += "\n" + manual_evidence(self.state()) + "\n" + run_evidence(self.task)
+            text += "\n" + manual_evidence(self.state()) + "\n" + run_evidence(self.task, refresh=True)
         Path(self.state()["next"][role]).write_text(text + "\n")
 
     def enter_tests(self):

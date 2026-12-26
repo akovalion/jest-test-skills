@@ -7,6 +7,7 @@ import json
 import re
 from pathlib import Path
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -182,7 +183,7 @@ def check_run(data, expected, code_time, end_time, *, reduced=False):
             check_assertion(case, reduced=reduced)
         actual[name] = sorted(a["fullName"] for a in assertions)
     n = sum(len(tests) for tests in actual.values())
-    require(actual and (expected is None or actual == expected), "Coverage run differs from the full Jest suites")
+    require(actual and (expected is None or actual == expected), "Coverage run differs from the full Jest suites. Check paths and fullName")
     for field in ("numTotalTests", "numPassedTests", "numTotalTestSuites", "numPassedTestSuites"):
         require(type(data[field]) is int and data[field] == (len(actual) if field.endswith("Suites") else n),
                 "Inconsistent coverage test totals")
@@ -192,7 +193,7 @@ def check_run(data, expected, code_time, end_time, *, reduced=False):
     return actual
 
 
-def evaluate(state, inventory, code_time, suites=None):
+def evaluate(state, inventory, code_time, suites=None, *, details=None, observations=None):
     root, task = Path(state["module"]), Path(state["task"])
     design = local(Path(state["directory"]) / "design.md")
     # compare() validates each target once against the actual files.
@@ -212,14 +213,20 @@ def evaluate(state, inventory, code_time, suites=None):
         if suites is not None or (task / folder / scope / "run.json").exists():
             files.append("run.json")
         observed_at = {}
+        started = time.monotonic()
         for filename in files:
             name = folder + "/" + scope + "/" + filename
             path = local(task / name)
             observed_at[filename] = path.stat().st_mtime_ns
             require(observed_at[filename] >= code_time, "Stale coverage inputs")
-            raw = path.read_bytes()
-            artifacts[name] = hashlib.sha256(raw).hexdigest()
-            values.append(json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique))
+            if observations is None:
+                raw = path.read_bytes()
+                artifacts[name] = hashlib.sha256(raw).hexdigest()
+                values.append(json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique))
+            else:
+                value, artifacts[name] = observations[name]
+                values.append(value)
+        loaded = time.monotonic()
         glob = values[0]["globalConfig"]
         project = values[0]["configs"][0]
         selectors.append([{k:v for k,v in obj.items() if k in (
@@ -239,6 +246,13 @@ def evaluate(state, inventory, code_time, suites=None):
                       reduced=values[0].get("version") == "27.5.1")
         for row in compare(policy[scope], values[0], values[1], root, inventory):
             rows.append(dict(row, scope=scope))
+        if details is not None:
+            details[scope] = dict(
+                read_json_seconds=round(loaded - started, 6),
+                validation_seconds=round(time.monotonic() - loaded, 6),
+                files={Path(p).relative_to(root).as_posix():
+                       {k: [v[k]["covered"], v[k]["total"]] for k in KEYS}
+                       for p, v in values[1].items() if p != "total"})
     if "unit" in policy:
         require(selectors[0] != selectors[1], "Both levels select the same test suite")
     binding = [state["module"], state["change"], inventory, artifacts]
@@ -330,7 +344,7 @@ def _restored_lists(state, pair, newer, bindings):
     return proof.relative_to(task).as_posix(), io.sha(expected)
 
 
-def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bindings=None):
+def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bindings=None, list_hashes=None):
     require(len(paths) == 2, "Expected integration and unit --listTests JSON")
     files = {"integration": [], "unit": []}
     expected = {name for name in inventory if not name.startswith("openspec/")
@@ -374,7 +388,7 @@ def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bi
         pair.append((source, hashlib.sha256(raw).hexdigest(), stamp))
         rows = json.loads(raw.decode("utf-8-sig"))
         label = "integration" if level == 0 else "unit"
-        require(isinstance(rows, list), f"Invalid --listTests JSON for {label}. Expected an array")
+        require(isinstance(rows, list) and all(isinstance(p, str) for p in rows), f"Invalid --listTests JSON for {label}. Expected an array")
         if not rows:
             require(set(planned.values()) == {1 - level},
                     f"Empty {label} --listTests. Check test files and level config before running mutations")
@@ -406,6 +420,8 @@ def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bi
         result["proof"] = _restored_lists(state, pair, {}, bindings)
     elif capture is not None:
         capture.extend(pair)
+    if list_hashes is not None:
+        list_hashes.update({p.relative_to(state["task"]).as_posix(): d for p, d, _ in pair})
     return result
 
 
@@ -473,6 +489,7 @@ if __name__ == "__main__":
     parser.add_argument("--jest", action="append", default=[], help="Jest JSON inside T, integration then unit")
     parser.add_argument("--base-spec", action="append", default=[], help="Base spec JSON inside T")
     args = parser.parse_args()
+    started = time.monotonic()
     try:
         root = Path.cwd().resolve()
         source = local(Path(__file__).resolve().parents[2] / "qa-explore/scripts/handoff.py")
@@ -502,7 +519,9 @@ if __name__ == "__main__":
                 suites = None
                 if combined:
                     suites, count, show_hash = scenario_suites(state, args, handoff, code_time)
-                result = evaluate(state, inventory, code_time, suites)
+                details = {}
+                result = evaluate(state, inventory, code_time, suites, details=details)
+                result["details"] = details
                 if combined:
                     result["scenarios"] = dict(status="ok", count=count)
                 # This same inspection already computed the current Apply draft.
@@ -518,6 +537,8 @@ if __name__ == "__main__":
         # Detailed membership is consumed in Verify, not printed back into the chat.
         if args.lists:
             result.pop("files")
+        else:
+            result["total_seconds"] = round(time.monotonic() - started, 6)
         print(json.dumps(result, ensure_ascii=False))
         sys.exit(0 if result["status"] == "ok" else 1)
     except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError, RuntimeError) as error:

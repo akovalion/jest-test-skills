@@ -24,6 +24,8 @@ def check(condition, title):
 def state(*args, fail=False, work_root=None):
     env = dict(os.environ)
     env.pop('QA_WORK_ROOT', None)
+    if (base / '.test-work').exists():
+        env['QA_WORK_ROOT'] = str(base / '.test-work')
     if work_root:
         env['QA_WORK_ROOT'] = str(work_root)
     run = subprocess.run([sys.executable, '-I', str(SCRIPT), *args], cwd=module, env=env,
@@ -70,6 +72,12 @@ with tempfile.TemporaryDirectory() as folder:
     module = base / 'Пример с пробелами'
     module.mkdir()
     (module / 'package.json').write_text('{"name":"@qa/demo"}', encoding='utf-8')
+    # Stand-in runtime, used only for checksums. No subprocess may run this project.
+    (base / 'node').symlink_to(sys.executable)
+    os.environ.update(PATH=str(base), NODE_OPTIONS="")
+    binary = module / 'node_modules/jest/bin/jest.js'
+    binary.parent.mkdir(parents=True)
+    binary.write_text("throw Error('must never be run')")
     source = module / 'index.js'
     source.write_text('v1', encoding='utf-8')
     fresh = state()
@@ -129,8 +137,8 @@ with tempfile.TemporaryDirectory() as folder:
     proof = manual_evidence(state())
     paths = dict(unit='unit.json', integration='integration.json', coverage_dir='coverage-proof',
                  lists=['integration-list.json', 'unit-list.json'])
-    check(record('apply', 'done\nqa-runs: ' + json.dumps(paths) + '\n' + proof)['current'] ==
-          ['plan', 'begin', 'apply'], 'fix needs review')
+    delivery = state()['delivery']
+    Path(delivery['draft']).write_text('done\nqa-runs: ' + json.dumps(paths) + '\n' + proof)
     journal = Path(plan['task']) / 'mutations.md'
     closed_log = journal.read_text()
     folder = Path(plan['task']) / 'coverage-proof/combined'
@@ -157,6 +165,9 @@ with tempfile.TemporaryDirectory() as folder:
         (task / (level+'-list.json')).write_text(json.dumps([suite['name']]))
         (task / (level + '.json')).write_text(json.dumps(dict(success=True, wasInterrupted=False, startTime=started,
             numTotalTests=1, numPassedTests=1, numTotalTestSuites=1, numPassedTestSuites=1, testResults=[suite])))
+    subprocess.check_output([sys.executable, '-I', str(SCRIPT.with_name('workflow.py')),
+                             '--deliver', delivery['key']], cwd=module, env=environment)
+    check(state()['current'] == ['plan', 'begin', 'apply'], 'fix needs review')
     fixture_review('tests')
     checked = record('verify', 'final')
     check('verify' not in checked['current'], 'unproven coverage blocks final')

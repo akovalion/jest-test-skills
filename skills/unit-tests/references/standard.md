@@ -6,9 +6,11 @@
 
 ## 1. Файлы
 
+Для автономного модуля следуй разделу 3 [правил размещения](module.md). Во всех примерах `test/` обозначает фактическую папку команды.
+
 | Вид | Где | Имя |
 |---|---|---|
-| Модульный | рядом с модулем | `discount.ts` → `discount.test.ts`, `LoginForm.tsx` → `LoginForm.test.tsx` |
+| Модульный | `test/unit/` для автономного модуля, в приложении по его правилам | `discount.ts` → `discount.test.ts`, `LoginForm.tsx` → `LoginForm.test.tsx` |
 | Интеграционный, API | `test/integration/<ресурс>/` | `test/integration/orders/orders.int.test.ts`; файл вырос - по операциям: `orders.create.int.test.ts` |
 | Интеграционный, библиотека | `test/integration/` | `parcel.int.test.ts` через публичный экспорт и реальные слои |
 | Интеграционный, экран | `test/integration/screens/` | `OrderSummary.int.test.tsx` |
@@ -147,7 +149,7 @@ describe('calculateOrderTotal', () => {
 ```markdown
 ## Тесты
 
-- Модульные тесты рядом с модулем, `*.test.ts`. Запуск через `npm run test:unit`.
+- Модульные тесты в `test/unit/`, `*.test.ts`. Запуск через `npm run test:unit`.
 - Интеграционные тесты в `test/integration/<ресурс>/*.int.test.ts`, экраны в `test/integration/screens/`. Запуск через `npm run test:int`. Укажи режим БД.
 - Оба уровня запускает `npm run test`. Для OpenSpec внешний `describe` совпадает с возможностью, следующий с требованием, `it` со сценарием.
 - Тест: подготовка, действие, проверка через пустую строку; без `if` и циклов вокруг проверок; варианты - `it.each`.

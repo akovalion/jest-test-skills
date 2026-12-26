@@ -16,7 +16,7 @@ runner = importlib.util.module_from_spec(module)
 module.loader.exec_module(runner)
 
 
-def run_evidence(task):
+def run_evidence(task, *, refresh=False):
     """Files for routing and hash comparisons only. No simulated Jest result is valid for final."""
     folder = task / "coverage-proof/combined"
     folder.mkdir(parents=True, exist_ok=True)
@@ -25,19 +25,32 @@ def run_evidence(task):
     root = task.parents[2] / task.parent.name
     unit = "add.test.js" if (root / "add.test.js").exists() else "price.test.js"
     suites = {"unit": str(root / unit), "int": str(root / "flow.test.js")}
+    planned = runner.task_map(root / "openspec/changes" / task.name / "tasks.md")
+    started = time.time_ns() // 1000000
+    source = root / ("add.js" if unit == "add.test.js" else "price.js")
+    config = dict(rootDir=str(root), collectCoverage=True, coverageDirectory=str(folder),
+                  coverageReporters=["json-summary"])
+    metrics = {k:dict(total=1, covered=1, pct=100) for k in ("statements","lines","functions","branches")}
+    def suite(level):
+        names = [(*r["ancestors"], r["title"]) for r in planned.values() if r["level"] == level]
+        cases = [dict(title=x[-1], ancestorTitles=list(x[:-1]), fullName=" ".join(x), status="passed",
+                      failing=False, invocations=1, numPassingAsserts=1) for x in names or [(level,)]]
+        return dict(name=suites[level], status="passed", assertionResults=cases)
     for path in ([task / n for n in (paths["unit"], paths["integration"], *paths["lists"])] +
                  [folder / n for n in ("config.json", "coverage-summary.json", "run.json")]):
-        if not path.exists():
-            value = dict(fixture=True)
+        if refresh or not path.exists():
+            if path.name == "config.json":
+                value = dict(globalConfig=config, configs=[config])
+            if path.name == "coverage-summary.json":
+                value = {"total":metrics, str(source):metrics}
             if path.name in paths["lists"]:
                 value = [suites[path.stem.split("-")[0]]]
             elif path.name in ("unit.json", "integration.json", "run.json"):
                 labels = ("int", "unit") if path.stem == "run" else ("int" if path.stem == "integration" else "unit",)
-                rows = [dict(name=suites[level], status="passed", assertionResults=[
-                    dict(title=level, ancestorTitles=[], fullName=level, status="passed",
-                         failing=False, invocations=1, numPassingAsserts=1)]) for level in labels]
-                value = dict(success=True, wasInterrupted=False, startTime=1, testResults=rows,
-                             numPassedTests=len(rows), numTotalTests=len(rows),
+                rows = [suite(level) for level in labels]
+                tests = sum(len(row["assertionResults"]) for row in rows)
+                value = dict(success=True, wasInterrupted=False, startTime=started, testResults=rows,
+                             numPassedTests=tests, numTotalTests=tests,
                              numPassedTestSuites=len(rows), numTotalTestSuites=len(rows))
             path.write_text(json.dumps(value))
     return "qa-runs: " + json.dumps(paths)
@@ -199,9 +212,9 @@ class ProofTests(unittest.TestCase):
                   for i, g in enumerate(self.spec["groups"])]
         self.run_batch(groups[1:])
 
-        def deliver(run):
+        def deliver(run, *, refresh=False):
             state = self.state()
-            body = "done\nChecks\nqa-batch: " + run + "\n" + run_evidence(self.task)
+            body = "done\nChecks\nqa-batch: " + run + "\n" + run_evidence(self.task, refresh=refresh)
             Path(state["delivery"]["draft"]).write_text(body)
             return self.flow.deliver(state, state["delivery"]["key"], self.flow.timing(None))
 
@@ -210,7 +223,7 @@ class ProofTests(unittest.TestCase):
                 test.write_text(test.read_text().replace("add(1)", "add( 1 )"))
             rid, count = self.run_batch(groups)
             self.assertEqual(count, 3)
-            self.assertEqual(deliver(rid)["route"]["action"], "review-tests")
+            self.assertEqual(deliver(rid, refresh=True)["route"]["action"], "review-tests")
             info, _ = self.review.prepare(self.root, None)
             self.assertEqual(info["mode"], mode)
             rows = ["changes", "independent: yes", f"open T1 {origin} test_fixes | incorrect test data"]

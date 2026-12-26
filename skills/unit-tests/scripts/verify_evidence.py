@@ -72,7 +72,7 @@ def scan(text, cap, main, excluded):
     requirement = None
     fence = None
     found = []
-    for row in text.splitlines():
+    for row in text.removeprefix("\ufeff").splitlines():
         if fence:
             if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*", row):
                 fence = None
@@ -134,7 +134,7 @@ def catalog(state, caps):
     return rows
 
 
-def _load(task, name, hashes, expected=dict):
+def _checked_path(task, name, hashes):
     require(isinstance(name, str) and name and "\\" not in name, "Expected relative JSON path")
     rel = Path(name)
     require(not rel.is_absolute() and rel.as_posix() == name and rel.suffix == ".json"
@@ -143,6 +143,11 @@ def _load(task, name, hashes, expected=dict):
     path = local(task / rel)
     require(name not in hashes and path.is_file() and 0 < path.stat().st_size <= 64 * 1024**2,
             "Missing, duplicate or oversized evidence file")
+    return path
+
+
+def _load(task, name, hashes, expected=dict):
+    path = _checked_path(task, name, hashes)
     raw = path.read_bytes()
     hashes[name] = hashlib.sha256(raw).hexdigest()
     data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
@@ -288,16 +293,8 @@ def _match(rows, keys, retired, tests, root):
             require(not any(c in ancestors and r in ancestors for c, r in active | retired),
                     "Unplanned or retired scenario test")
     require(set(mapped) == keys, "Missing scenario test")
-    require(not any(coverage.task_problems_from_rows(rows, keys, mapped)), "Wrong task, suite or level")
-    # spec_coverage accepts path suffixes. Here M is known, so require exact module paths.
-    for c, r, s in keys:
-        test = mapped[c, r, s]
-        relative = Path(test["file"]).relative_to(root).as_posix()
-        prefix = (f"«{r}» / «{s}»", f"{r} / {s}")
-        require(any((not cap or cap == c) and level == test["run"]
-                    and any(body.startswith(p + separator + "`" + relative + "`")
-                            for p in prefix for separator in (" - ", " в "))
-                    for level, cap, body in rows), "Task must cite the exact suite path under M")
+    problems = list(coverage.task_problems_from_rows(rows, keys, mapped, root=root))
+    require(not problems, "Wrong task, suite or level. " + " | ".join(problems))
 
 
 def _verify(state, paths, inventory=None, *, bindings=None):
@@ -392,10 +389,9 @@ def _verify(state, paths, inventory=None, *, bindings=None):
     _match(rows, keys, retired, tests, root)
     if result == "final":
         # Hash the actual two lists in T, then reconcile ALL suite paths (including custom Jest patterns).
-        for name in paths["lists"]:
-            _load(task, name, hashes, list)
-        selection = gate.lists(root, inventory, [task / name for name in paths["lists"]], state,
-                               bindings=bindings)
+        sources = [_checked_path(task, name, hashes) for name in paths["lists"]]
+        require(len(set(sources)) == 2, "Duplicate --listTests evidence")
+        selection = gate.lists(root, inventory, sources, state, bindings=bindings, list_hashes=hashes)
         if "proof" in selection:
             name, value = selection["proof"]
             require(name not in hashes, "Overlapping --listTests evidence")
@@ -460,10 +456,17 @@ def _claim(state, paths, *, inventory=None):
     runner = dependency(HERE.parents[2] / "qa-apply/scripts/mutation_runner.py")
     require("mutations.md" in tests["journals"]
             and review.journals_for(task) == tests["journals"], "Review the changed or incomplete mutation journal")
+    layout = dependency(HERE.parents[2] / "qa-explore/scripts/layout.py")
+    problems = []
+    folder = Path(state["directory"])
+    layout.check(Path(state["module"]), folder, runner.io.file(folder / "design.md").read_text(encoding="utf-8"),
+                 runner, problems, [], applied=True)
+    require(not problems, " | ".join(problems))
     bindings = {}
     mutations = runner.verified_targets(state, strict=True, files=inventory, bindings=bindings)
     require(mutations == tests.get("mutations") and mutations["mode"] == tests["evidence_mode"],
             "Evidence no longer matches the independent review")
+    review.check_submission(state, bindings, mutations, tests.get("runs"), runner, final=True)
     data = verify(dict(state, reports=dict(state["reports"], verify=dict(result="final"))), paths, inventory,
                   bindings=dict(bindings, io=runner.io, inputs=inputs))
     delivery = bindings["apply_body"]

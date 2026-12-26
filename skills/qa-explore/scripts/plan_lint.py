@@ -57,6 +57,8 @@ def task_rows(root, path, issues):
     auxiliary = 0
     for n, line in enumerate(lines, 1):
         here = f"tasks.md:{n}"
+        if "[QA-DRAFT]" in line:
+            issues.append(f"{here} - дополни проверку THEN и способ выявления поломки")
         if re.match(r"^\s*##(?:\s|$)", line):
             title = runner.TITLE.fullmatch(line) if line.startswith("## ") else None
             cap = None
@@ -122,6 +124,9 @@ def task_rows(root, path, issues):
                 issues.append(f"tasks.md - исполнитель иначе распознал задачу {key}")
     except ValueError as error:
         issues.append(f"tasks.md - {error}")
+    for old, labels in references.items():
+        if labels.isdisjoint(expected):
+            issues.append(f"{old} - замена должна ссылаться на сценарий, одной служебной задачи недостаточно")
     return keys, {cap for cap, _ in headers}, len(expected), auxiliary, references
 
 
@@ -143,7 +148,7 @@ def legacy(design, references, issues):
                 issues.append(f"tasks.md - нет {old} -> {number} в Existing Tests")
 
 
-def catalog(root, folder, design, keys, headers, issues, warnings):
+def catalog(root, folder, design, keys, headers, issues, warnings, *, skeleton=None):
     """Use Verify's source parser and selection rules. Never include unrelated main specs."""
     skip = handoff.pc.skip_specs(folder)
     delta = handoff.local(folder / "specs")
@@ -165,7 +170,9 @@ def catalog(root, folder, design, keys, headers, issues, warnings):
                 if key in cases:
                     issues.append(f"{rel} - повтор сценария " + " / ".join(row))
                 cases.add(key)
-            records, renames = evidence._source(path, main)
+                if skeleton is not None:
+                    skeleton.append(key)
+            records, renames = handoff.pc.parse_source(body.removeprefix("\ufeff"), main)
             if not main and not (root / "openspec/specs" / cap / "spec.md").is_file():
                 purpose = re.search(r"(?ms)^## Purpose[ \t]*\n(.*?)(?=^##? |\Z)", body)
                 if not purpose or len(purpose[1].strip()) < 50:
@@ -185,6 +192,8 @@ def catalog(root, folder, design, keys, headers, issues, warnings):
 
     for path in files:
         cap = path.parent.relative_to(delta).as_posix()
+        if skeleton is not None and cap not in headers:
+            continue
         covered.add(cap)
         add(path, cap, False)
     excluded.update(key[:2] for key in cases)
@@ -200,13 +209,18 @@ def catalog(root, folder, design, keys, headers, issues, warnings):
     if skip and not selected:
         issues.append("Укажи основные возможности для skip_specs")
     for cap in sorted(selected):
+        if skeleton is not None and cap not in headers:
+            continue
         if not CAP.fullmatch(cap):
             issues.append("design.md - неверное имя в base-spec")
             continue
         add(root / "openspec/specs" / cap / "spec.md", cap, True)
     if not cases:
         issues.append("В выбранных спецификациях нет сценариев")
+    if skeleton is not None:
+        return
     for key in sorted(cases - keys.keys()):
+        # Compare the complete catalog even when individual scaffolds selected only one capability.
         issues.append("Нет задачи - " + " / ".join(key))
     for key in sorted(keys.keys() - cases):
         issues.append(f"tasks.md:{keys[key]} - нет сценария " + " / ".join(key))
@@ -377,6 +391,13 @@ def check(root, change, *, state=None, history=None, before=None, original=None,
         try:
             design = runner.io.file(folder / "design.md").read_text(encoding="utf-8")
             legacy(design, refs, issues)
+            layout = handoff.helper("qa-explore/scripts/layout.py")
+            try:
+                placement = layout.check(root, folder, design, runner, issues, result["warnings"])
+                if placement is not None:
+                    result["layout"] = placement
+            except ERRORS as error:
+                issues.append(f"design.md - test-layout - {error}")
             policy = None
             try:
                 current = gate.read_policy(design, root)
@@ -417,13 +438,48 @@ def check(root, change, *, state=None, history=None, before=None, original=None,
     return dict(result, status="changes" if issues else "ok", issues=issues)
 
 
+def skeleton(root, change, cap, level, target, section, rules=None):
+    """Emit new unchecked task rows only. Never infer test level, output path or expected behaviour."""
+    runner.io.require(CAP.fullmatch(cap) and section > 0 and level in ("unit", "integration")
+                      and test_path(root, target) and chr(96) not in target, "Invalid section, level, capability or test path")
+    folder = handoff.local(root / handoff.pc.scope(change))
+    design = runner.io.file(folder / "design.md").read_text(encoding="utf-8")
+    reader = handoff.helper("qa-explore/scripts/layout.py")
+    layout = reader.declaration(design, runner.io)
+    if layout is not None:
+        base = reader.location(root, layout.get("root"), handoff.pc, runner.io, True)
+        runner.io.require(base in (root / target).parents, "Outside test-layout")
+    issues, rows = [], []
+    catalog(root, folder, design, {}, {cap}, issues, [], skeleton=rows)
+    runner.io.require(not issues, " | ".join(issues))
+    selected = [(r, s) for c, r, s in rows if c == cap and (not rules or r in rules)]
+    runner.io.require(selected and set(rules or []) <= {r for r, _ in selected}, "Unknown requirement or capability")
+    lines = [f"## {section}. {level}: {cap}"]
+    for i, (rule, case) in enumerate(selected, 1):
+        runner.io.require(all(v.isprintable() and "»" not in v and "«" not in v for v in (rule, case)),
+                          "Unsupported scenario heading")
+        lines.append(f"- [ ] {section}.{i} «{rule}» / «{case}» - {chr(96)}{target}{chr(96)}, [QA-DRAFT]")
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", type=Path, default=Path.cwd())
     parser.add_argument("--change", required=True)
+    parser.add_argument("--skeleton", action="store_true", help="Print one new task section, never write files")
+    parser.add_argument("--capability")
+    parser.add_argument("--level", choices=("unit", "integration"))
+    parser.add_argument("--file")
+    parser.add_argument("--section", type=int)
+    parser.add_argument("--requirement", action="append")
     args = parser.parse_args()
     root = args.module.resolve()
     try:
+        if args.skeleton:
+            if not all((args.capability, args.level, args.file, args.section)):
+                parser.error("--skeleton requires --capability, --level, --file and --section")
+            print(skeleton(root, args.change, args.capability, args.level, args.file, args.section, args.requirement))
+            sys.exit(0)
         timeline = {}
         state = handoff.inspect(root, args.change, history=timeline)
         result = check(root, args.change, state=state if "plan_id" in state else None, history=timeline.get("plan", []))

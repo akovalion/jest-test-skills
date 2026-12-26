@@ -43,7 +43,8 @@ def delivery_clock(clock, begin):
         return clock
     # A wait spanning both parts cannot be allocated to just one of them.
     seconds = clock["ended"] - boundary
-    return dict(started=boundary if seconds >= 0 else None, ended=clock["ended"],
+    return dict({k: clock[k] for k in ("kit", "schema", "resumed") if k in clock},
+                started=boundary if seconds >= 0 else None, ended=clock["ended"],
                 seconds=seconds if seconds >= 0 else None, wait=None, work=None, overlap=True)
 
 
@@ -175,6 +176,12 @@ def publish(root, change, role, name, clock, paths=None, *, probe=False):
             suffix += "begin-proof: " + proof + "\n"
         else:
             require("tests" in state["current"], "Review the current Apply before Verify")
+            if verdict == "discussion":
+                require(not handoff.blocking_fixes(state["reports"]["tests"]),
+                        "Resolve open test or plan fixes before discussion")
+                require(not handoff.helper("qa-apply/scripts/mutation_runner.py").unfinished(task),
+                        "Unresolved mutation. Inspect mutations.md")
+                require(handoff.recheck(state) is not False, "Recheck stale review evidence before discussion")
             previous = state["reports"].get("verify")
             if "verify" in state["current"] and previous["result"] == verdict:
                 # inspect() has already rechecked the current final, including the raw evidence.
@@ -266,22 +273,37 @@ def deliver(state, key, clock, *, show_ref=None):
         verdict, _, details = body.partition("\n")
         require(verdict in handoff.VERDICTS["apply"] and details.strip()
                 and CLOCK not in body and "qa-proof: " not in body and "qa-list-proof:" not in body
-                and "qa-show:" not in body,
+                and "qa-show:" not in body and "qa-submission:" not in body and "qa-layout-warning:" not in body,
                 "Incomplete or malformed Apply draft")
         require(show_ref is None or verdict == "done", "--show-ref requires a complete delivery")
         if verdict == "done":
             tasks = io.file(Path(current["directory"]) / "tasks.md")
             ticks = list(handoff.pc.TICK.finditer(tasks.read_bytes()))
             require(ticks and all(t[2] != b" " for t in ticks), "Open or missing tasks in the new delivery")
+            placement_issues = []
+            placement_warnings = []
+            folder = Path(current["directory"])
+            handoff.helper("qa-explore/scripts/layout.py").check(
+                root, folder, io.file(folder / "design.md").read_text(encoding="utf-8"),
+                runner, placement_issues, placement_warnings, applied=True)
+            require(not placement_issues, " | ".join(placement_issues))
         candidate = dict(current, reports=dict(current["reports"], apply=dict(path=str(draft))))
         bindings, runs, suffix = {}, None, ""
         facts = [] if "apply" in current["current"] else None
         checked = runner.verified_targets(candidate, files=files, bindings=bindings)
         require(bindings.pop("apply_body") == body, "Draft changed during the Apply check")
         scope = handoff.helper("test-review/scripts/review_scope.py")
+        parts = {}
+        if bindings["manual"] and not bindings["runtime"]:
+            try:
+                bindings["runtime"] = runner.io.verified_runtime(root, parts)
+            except runner.io.RuntimeUnavailable:
+                # A nonstandard manual setup may document a limitation but cannot reach final.
+                parts = {}
         if scope.declares_runs(verdict, body):
             paths = scope.run_paths(body)
-            runs = scope.checked_runs(task, paths, facts=facts, planned=bindings["planned"])
+            runs = scope.checked_runs(task, paths, facts=facts, planned=bindings["planned"],
+                                      complete=(current, files, bindings["expected_cases"]) if verdict == "done" else None)
             if bindings["manual"] and io.local(task / "list-proofs").is_dir():
                 gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
                 pair = [task / name for name in paths["lists"]]
@@ -316,7 +338,7 @@ def deliver(state, key, clock, *, show_ref=None):
             else:
                 prior = io.file(Path(current["reports"]["apply"]["path"])).read_text(encoding="utf-8")
                 previous = prior.partition("\n")[2].split("\n" + CLOCK)[0]
-                previous = previous.split("\nqa-list-proof:")[0].split("\nqa-show:")[0].strip()
+                previous = re.split(r"\nqa-(?:submission|layout-warning|list-proof|show):", previous, 1)[0].strip()
                 updated = completing or details.strip() != previous
             require(updated, "No new evidence in the Apply draft. Keep the existing review.")
         latest = handoff.inspect(root, current["change"])
@@ -324,13 +346,19 @@ def deliver(state, key, clock, *, show_ref=None):
                 "Stale Apply or active mutation")
         path = Path(latest["next"]["apply"])
         clock = delivery_clock(clock, current["reports"]["begin"])
+        if verdict == "done":
+            for warning in placement_warnings:
+                suffix += "qa-layout-warning: " + json.dumps(warning, ensure_ascii=False) + "\n"
+        seal = scope.submission(current, checked, runs, bindings, parts)
+        suffix += "qa-submission: " + json.dumps(seal, sort_keys=True) + "\n"
         io.promote(draft, path, body, suffix + CLOCK + json.dumps(clock, sort_keys=True) + "\n")
         after = handoff.inspect(root, current["change"])
         handoff.expect(after, "tests", current["plan_id"])
         require(after["reports"]["apply"]["path"] == str(path)
                 and after["reports"]["apply"]["result"] == verdict, "Recheck the current delivery")
         return dict(report=str(path), result=verdict, review_mode=after["review_mode"],
-                    current=after["current"], route=after["route"], mutations=checked)
+                    current=after["current"], route=after["route"], mutations=checked,
+                    layout_warnings=placement_warnings if verdict == "done" else [])
 
 
 def number(value):
@@ -354,7 +382,7 @@ def records(task, directory, pattern, errors):
             errors.append(directory)
 
 
-def individual(task, errors):
+def individual(task, errors, summary=None):
     seen, timings = set(), []
     for phase in ("before", "during", "after"):
         for path, data in records(task, "mutation-individual", "*/" + phase + ".json", errors):
@@ -373,6 +401,9 @@ def individual(task, errors):
             end = suites[0].get("endTime")
             if number(end) and end >= start:
                 timings.append((end - start) / 1000)
+    if summary is not None:
+        summary.update(individual_launches=len(seen), individual_measured=len(timings),
+                       individual_seconds=sum(timings) if timings else None)
     if not seen:
         return []
     return [f"- Уникальных индивидуальных запусков по JSON {len(seen)}. "
@@ -380,7 +411,7 @@ def individual(task, errors):
             f"сумма в секундах {fmt(sum(timings) if timings else None)}."]
 
 
-def runs(task, errors):
+def runs(task, errors, summary=None):
     # Counts of launches, measurements, and cached groups are distinct from accepted targets.
     lines = ["## Мутации и Jest", ""]
     probes = list(records(task, "mutation-probes", "*.json", errors))
@@ -401,7 +432,10 @@ def runs(task, errors):
                         lines.append(f"  - {level}. " + reason[:180])
     seen = set()
     times, launches, saved, configs, stopped, cached = [], [], [], [], 0, 0
-    phases = {name: [] for name in ("before", "during", "after")}
+    phases = {name: [] for name in ("before", "during", "after", "input_checks")}
+    overhead = {name: [] for name in ("runtime_files", "dependencies", "configuration")}
+    edits, samples, reasons = set(), [], {}
+    attempted = 0
     for name in ("result", "stopped"):
         for path, row in records(task, "mutation-runs", "*/" + name + ".json", errors):
             if row.get("id") != path.parent.name or row["id"] in seen:
@@ -417,6 +451,12 @@ def runs(task, errors):
                 saved.append(row["saved_by_grouping"])
             if type(row.get("config_launches")) is int and row["config_launches"] >= 0:
                 configs.append(row["config_launches"])
+            if number(row.get("runtime_seconds")):
+                samples.append(row["runtime_seconds"])
+            if isinstance(row.get("timings"), dict):
+                for key in overhead:
+                    if number(row["timings"].get(key)):
+                        overhead[key].append(row["timings"][key])
             metrics = row.get("metrics", [])
             if not isinstance(metrics, list):
                 errors.append("metrics")
@@ -425,9 +465,16 @@ def runs(task, errors):
                 if not isinstance(group, dict) or not isinstance(group.get("seconds"), dict):
                     errors.append("metrics")
                     continue
+                if isinstance(group.get("edit"), str):
+                    edits.add(group["edit"])
+                reason = group.get("reuse_reason")
+                if reason in ("reused", "forced", "no-reuse", "no-matching-proof", "no-prior-complete-batch",
+                              "recheck-failed"):
+                    reasons[reason] = reasons.get(reason, 0) + 1
                 if group.get("cached"):
                     cached += 1
                     continue
+                attempted += 1
                 for phase, values in phases.items():
                     duration = group["seconds"].get(phase)
                     if number(duration):
@@ -440,7 +487,21 @@ def runs(task, errors):
               f"от группировки по доступным данным {fmt(sum(saved) if saved else None)}.",
               "- Секунды по измеренным фазам завершённых пакетов. " +
               ", ".join(f"{key} {fmt(sum(values) if values else None)}" for key, values in phases.items()) + "."]
-    suites = list(records(task, "suite-runs", "*/timing.json", errors))
+    suites, measured_suites = [], set()
+    for path, data in records(task, "suite-runs", "*/timing.json", errors):
+        level = data.get("level")
+        try:
+            if level in ("unit", "integration"):
+                source = io.local(path.parent / (level + ".json"))
+                if source.is_file():
+                    identity = (level, io.digest_file(io.file(source)))
+                    if identity in measured_suites:
+                        errors.append("повтор JSON полного запуска")
+                        continue
+                    measured_suites.add(identity)
+        except (OSError, ValueError):
+            errors.append("suite-runs")
+        suites.append((path, data))
     configs.extend(row["config_launches"] for _, row in suites if type(row.get("config_launches")) is int)
     lines.append(f"- Вызовов конфигурации с измерениями {sum(configs) if configs else 'нет данных'}. "
                  "Общий npm test, --listTests и покрытие вне числа адресных запусков.")
@@ -448,7 +509,24 @@ def runs(task, errors):
         measured = [row["seconds"] for _, row in suites if number(row.get("seconds"))]
         lines.append(f"- Полных запусков с журналом Jest 27 всего {len(suites)}. "
                      f"Измерено {len(measured)}, сумма в секундах {fmt(sum(measured) if measured else None)}.")
-    lines += individual(task, errors)
+    totals = {k: round(sum(v), 6) for k, v in {**overhead, **phases}.items() if v}
+    if any(v for v in overhead.values()):
+        lines.append("- Измеренные операции внутри пакетов, с. " +
+                     ", ".join(f"{k} {totals[k]}" for k in overhead if k in totals) + ".")
+    if reasons:
+        lines.append("- Причины запуска или повторного использования. " +
+                     ", ".join(f"{key} {count}" for key, count in sorted(reasons.items())) + ".")
+    if edits:
+        lines.append(f"- Уникальных пакетных поломок с идентификатором {len(edits)}.")
+    if samples:
+        lines.append(f"- Замеры окружения при подготовке пакетов {len(samples)}, секунд {fmt(sum(samples))}.")
+    if summary is not None:
+        summary.update(batches=total, stopped=stopped, cached_groups=cached,
+                       measured_groups=attempted, reuse_reasons=reasons, timing_seconds=totals,
+                       batch_launches=sum(launches) if launches else None,
+                       batch_seconds=sum(times) if times else None, distinct_batch_edits=len(edits) or None,
+                       suite_launches=len(suites), configuration_calls=sum(configs) if configs else None)
+    lines += individual(task, errors, summary)
     log = io.local(task / "mutations.md")
     if log.exists():
         text = io.file(log).read_text(encoding="utf-8")
@@ -473,7 +551,7 @@ def durations(row):
     return seconds, wait, seconds - wait
 
 
-def audit(state, save=None, clock=None, *, published=False):
+def audit(state, save=None, clock=None, *, published=False, portable=False):
     task = Path(state["task"])
     require("current" in state, "Select a complete change")
     if save:
@@ -500,6 +578,9 @@ def audit(state, save=None, clock=None, *, published=False):
              "", "## Этапы", "", "| Шаг | Роль | Итог | Режим | Всего, с | Ожидание ответа, с | Работа, с |",
              "|---|---|---|---|---:|---:|---:|"]
     intervals, overlaps, current_groups = [], [], {}
+    report = handoff.helper("qa-explore/scripts/summary.py")
+    events, active_proofs = [], {}
+    row_index = len(lines)
 
     def stage_row(prefix, facts):
         interval = durations(facts)
@@ -507,13 +588,29 @@ def audit(state, save=None, clock=None, *, published=False):
         lines.append(prefix + " | ".join(map(fmt, interval)) + " |")
         return interval
 
+    stage_keys = set()
     for path, row in records(task, "stage-times", "*.json", errors):
         if row.get("stage") in ("propose", "update"):
+            identity = review.digest(row)
+            if identity in stage_keys:
+                errors.append("повтор записи времени")
+                continue
+            stage_keys.add(identity)
+            start = row.get("explore_started")
+            end = row.get("explore_ended")
+            if row["stage"] == "propose" and report.seconds(start):
+                complete = report.seconds(end) and start <= end
+                explore = dict(started=start, ended=end, seconds=end-start if complete else None)
+                stage_row("| - | explore | чтение | - | ", explore)
+                events.append(report.event("explore", None, explore))
             stage_row(f"| - | {row['stage']} | проверка плана | - | ", row)
+            events.append(report.event(row["stage"], None, row))
     reasons, repeated, missed = [], 0, 0
     run_sets, coverage_runs = set(), set()
     plan_after_start = 0
     started = False
+    last_tests = {}
+    deliveries = {}
     for seq, role, path in sorted(history):
         if role == "begin":
             started = True
@@ -528,18 +625,25 @@ def audit(state, save=None, clock=None, *, published=False):
                 facts = review.receipt(path) or {}
                 if facts and role in state["current"] and str(path) == state["reports"][role]["path"]:
                     current_groups[role] = review.groups(facts)
+                    active_proofs[role] = facts
+                if role == "tests":
+                    last_tests = facts
                 if role == "tests" and facts.get("runs"):
                     evidence = facts["runs"]
-                    run_sets.add(review.digest(evidence))
-                    coverage_runs.update((p, h) for p, h in evidence.items() if p.endswith("/run.json"))
+                    run_sets.add(facts.get("run_facts") or review.digest(sorted(evidence.values())))
+                    folder = deliveries.get(facts.get("delivery"))
+                    if folder:
+                        coverage_runs.update(evidence[p] for scope in ("unit", "integration", "combined")
+                                             if (p := f"{folder}/{scope}/run.json") in evidence)
                 origins = list(facts.get("open", {}).values())
                 repeated += origins.count("repeat")
                 missed += origins.count("missed")
                 reason = facts.get("reason")
                 if reason:
-                    reasons.append(f"- {seq:04d} " + reason)
+                    reasons.append(f"- {seq:04d} " + " / ".join(facts.get("reasons") or [reason]))
             elif role == "begin":
                 facts = begin_clock(body)
+                last_tests = {}
             elif role in ("apply", "verify") and body[-1].startswith(CLOCK):
                 facts = json.loads(body[-1][len(CLOCK):])
             elif role == "verify":
@@ -549,16 +653,46 @@ def audit(state, save=None, clock=None, *, published=False):
                     require(facts.get("report") == handoff.pc.digest(path), "Verify report changed")
                 elif path.name == save:
                     facts = clock or {}
+            if role == "apply":
+                last_tests = {}
+                if any(line.startswith("qa-runs:") for line in body):
+                    deliveries[handoff.pc.digest(path)] = review.run_paths("\n".join(body))["coverage_dir"]
             require(isinstance(facts, dict), "Invalid timing")
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
             errors.append(f"{seq:04d}")
             result, facts = "нет данных", {}
         mode = facts.get("mode") if facts.get("mode") in ("full", "focus") else "-"
         interval = stage_row(f"| [{seq:04d}]({path.name}) | {role} | {result} | {mode} | ", facts)
+        eligible = not (role == "verify" and result == "discussion" and handoff.blocking_fixes(last_tests))
+        events.append(report.event(role, seq, facts, result if eligible else None))
         if role in review.AXES:
             reviews.append(interval[0])
         if role == "apply" and facts.get("overlap"):
             overlaps.append(f"{seq:04d}")
+    active_mutation = handoff.helper("qa-apply/scripts/mutation_runner.py").unfinished(task)
+    now_diagnostic = {}
+    rechecked = False if active_mutation else handoff.recheck(state, now_diagnostic)
+    if active_mutation:
+        lines[2] = "Следующий шаг - recover-mutation. Сверьте журнал и восстановите исходник."
+    elif rechecked is False:
+        lines[2] = "Следующий шаг - review-tests. Требуется сверка доказательств после изменения условий."
+    if active_mutation:
+        now_diagnostic["failed"] = "mutations"
+    if rechecked is False and "tests" in active_proofs:
+        active_proofs["tests"] = dict(active_proofs["tests"], diagnostic=now_diagnostic)
+    summary = dict(kit=handoff.KIT_VERSION, schema=handoff.RECEIPT_VERSION,
+                   time=report.timeline(events),
+                   current=report.current(state, active_proofs, io, rechecked, active_mutation),
+                   repeat=repeated, missed=missed, reviewed_sets=len(run_sets),
+                   coverage_reports=len(coverage_runs), unreadable=len(errors))
+    if portable:
+        runs(task, errors, summary)
+        summary["storage"] = report.storage(task)
+        summary["unreadable"] = len(errors)
+        return summary
+    lines[row_index:] = [line for e, line in sorted(zip(events, lines[row_index:]),
+                        key=lambda pair: (pair[0]["start"] is None, pair[0]["start"]))]
+    lines[2:2] = report.readable(summary, state)
     known = [n for n in reviews if number(n)]
     measured = [(wait, work) for _, wait, work in intervals if work is not None]
     lines += ["", f"Ревью с таймером {len(known)} из {len(reviews)}. "
@@ -624,6 +758,10 @@ def main():
     parser.add_argument("--show-ref", help="Optional show_ref from the combined coverage check for --deliver")
     parser.add_argument("--started", type=int, help="started from the first handoff of this stage")
     parser.add_argument("--wait", type=int, help="only measured seconds waiting for an answer")
+    parser.add_argument("--explore-started", type=int)
+    parser.add_argument("--explore-ended", type=int)
+    parser.add_argument("--resumed", action="store_true")
+    parser.add_argument("--phases", help="JSON of measured disjoint Apply intervals in seconds")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", choices=("propose", "update"))
     mode.add_argument("--begin", metavar="BEGIN_FILENAME", help="Record a confirmed start and its snapshot")
@@ -631,10 +769,23 @@ def main():
     mode.add_argument("--deliver", metavar="KEY")
     mode.add_argument("--audit", action="store_true", help="print Markdown without writing")
     mode.add_argument("--save-audit", metavar="VERIFY_FILENAME")
+    mode.add_argument("--summary", action="store_true", help="Only local counters, no raw evidence or paths")
     args = parser.parse_args()
     require(not args.probe or args.begin, "--probe requires --begin")
     require(args.show_ref is None or args.deliver, "--show-ref requires --deliver")
-    clock = timing(args.started, args.wait)
+    clock = dict(timing(args.started, args.wait), kit=handoff.KIT_VERSION, schema=handoff.RECEIPT_VERSION)
+    if args.explore_started is not None or args.explore_ended is not None:
+        require(args.plan == "propose" and args.started and args.explore_started
+                and 0 < args.explore_started <= args.started and (args.explore_ended is None
+                or args.explore_started <= args.explore_ended <= args.started), "Invalid Explore interval")
+        clock.update(explore_started=args.explore_started, explore_ended=args.explore_ended)
+    if args.deliver:
+        clock["resumed"] = args.resumed
+    elif args.resumed or args.phases is not None:
+        raise ValueError("Apply timing requires --deliver")
+    if args.phases is not None:
+        clock["phases"] = handoff.helper("qa-explore/scripts/summary.py").phases(
+            json.loads(args.phases, object_pairs_hook=io.unique), clock["seconds"], args.wait)
     require(not args.snapshot or args.plan, "--snapshot is for --plan")
     require(not args.plan or args.snapshot, "Use --snapshot with --plan")
     paths = dict(openspec=args.openspec, validation=args.validation, base_spec=args.base_spec)
@@ -656,6 +807,9 @@ def main():
         result = plan(state, args.plan, clock, snapshot, args.snapshot, args.init, history=timeline.get("plan", []))
     else:
         state = handoff.inspect(root, args.change)
+        if args.summary:
+            print(json.dumps(audit(state, portable=True), allow_nan=False))
+            return 0
         if args.audit:
             print(audit(state), end="")
             return 0
@@ -668,4 +822,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RuntimeError, OverflowError) as err:
+        if "--summary" in sys.argv:
+            sys.exit("Summary unavailable. Check local records.")
         sys.exit("Check unavailable: " + str(err))

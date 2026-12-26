@@ -277,6 +277,10 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
     require(isinstance(manual, list) and all(isinstance(t, str) and t in tasks for t in manual)
             and len(set(manual)) == len(manual), "Expected distinct task numbers for individual checks")
     seen, jobs, flags_by_level, test_lines = set(manual), [], {}, {}
+    selectors = {}
+    for entry in tasks.values():
+        selector = entry["file"], entry["name"].casefold()
+        selectors[selector] = selectors.get(selector, 0) + 1
     if package is None:
         package = io.load(root / "package.json")
     protected = (jest_inputs(root, package) if inputs is None else inputs) | {root / t["file"] for t in tasks.values()}
@@ -301,6 +305,8 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
                     and t["task"] not in seen, "Unknown or duplicate task")
             seen.add(t["task"])
             row = tasks[t["task"]]
+            require(selectors[row["file"], row["name"].casefold()] == 1,
+                    "Duplicate test names under case-insensitive filtering")
             current = (row["file"], row["level"])
             require(pair in (None, current), "Separate test files and levels into different groups")
             pair = current
@@ -475,7 +481,10 @@ def context(state, spec, files=None, *, measured=None):
     inventory = dict(files) if files is not None else pc.inventory(root)["files"]
     inventory.pop("openspec/changes/" + state["change"] + "/tasks.md")
     require(not any(v.startswith("link:") for v in inventory.values()), "Review linked inputs individually")
-    runtime = measured if measured is not None else io.runtime(root)
+    parts, timings = {}, {}
+    sampled = time.monotonic()
+    runtime = measured if measured is not None else io.runtime(root, parts, timings)
+    runtime_seconds = time.monotonic() - sampled
     reviewed = approvals(state)
     base = io.key([state["module"], str(task), state["plan_id"], runtime, reviewed])
     full = io.key(inventory)
@@ -502,6 +511,7 @@ def context(state, spec, files=None, *, measured=None):
     if "editorial_from" in spec:
         editorial_inputs(state, task, spec["editorial_from"], transfer, jobs)
     return dict(jobs=jobs, original_groups=len(spec["groups"]), command=command, runtime=runtime,
+                runtime_parts=parts, runtime_seconds=runtime_seconds, timings=timings,
                 token=io.key([base, inventory, spec]), tasks=tasks, approvals=reviewed, transfer=transfer)
 
 
@@ -621,7 +631,7 @@ def verify_group(state, job, identifier, codes, *, receipt=None):
     return proof
 
 
-def measure(state, job, command, timeout, attempts, *, with_timing=False):
+def measure(state, job, command, timeout, attempts, *, with_timing=False, boundary=None):
     task, root = Path(state["task"]), Path(state["module"])
     folder, meta = io.backups(state, job)
     test = root / job["file"]
@@ -644,6 +654,11 @@ def measure(state, job, command, timeout, attempts, *, with_timing=False):
             code, times[phase] = stage(job, command, root, folder, phase, timeout, attempts)
         codes.append(code)
         require(pc.digest(io.file(test)) == test_hash, "Test changed during Jest")
+        if boundary is not None and phase != "after":
+            # 'during' has restored the source. Never execute another phase on a changed module.
+            check_started = time.monotonic()
+            boundary()
+            times["input_checks"] = times.get("input_checks", 0) + round(time.monotonic()-check_started, 6)
     if failure:
         raise failure
     result = verify_group(state, job, folder.name, codes)
@@ -761,17 +776,23 @@ def prepare(state, spec, fresh, files=None, *, journal=None):
         except (OSError, ValueError, TypeError, KeyError):
             pass  # Corrupt or incomplete results cannot supply a replay.
     cache = {} if fresh else previous(task, journal, wanted, last)
-    pending = []
+    pending, reasons = [], []
     for job in batch["jobs"]:
+        reason = "forced" if fresh else "no-reuse" if job["reuse"] == "never" else (
+            "no-matching-proof" if completed or cache else "no-prior-complete-batch")
         item = cache.get(job["key"]) if job["reuse"] != "never" else None
         if item is None and "editorial" in job and cache.get(job["editorial"]["key"]) == job["editorial"]:
             item = job["editorial"]
         if item:
             try:
                 recheck(state, job, item)
+                reason = "reused"
             except (ValueError, KeyError, OSError, TypeError, IndexError, AttributeError):
                 item = None
+                reason = "recheck-failed"
         pending.append(item)
+        reasons.append(reason)
+    batch["reuse_reasons"] = reasons
     batch["reuse"] = pending
     batch["individual"] = spec.get("individual", [])
     batch["prior_cache"] = bool(cache) or bool(completed)
@@ -807,7 +828,8 @@ def overview(batch):
             entry.update(possible_savings=None, blocked="Duplicate merged test names")
         suggestions.append(entry)
     return dict(preview=batch["preview"], retry_of=batch.get("retry_of"), groups=len(jobs), adapter=jobs[0]["adapter"],
-                existing_run=batch.get("existing_run"),
+                existing_run=batch.get("existing_run"), timings=batch.get("timings", {}),
+                reuse_reasons=batch.get("reuse_reasons", []),
                 individual=batch.get("individual", []),
                 extra_helpers=["assertions27.cjs", "circus27.cjs"] if jobs[0]["adapter"] == "circus27" else [],
                 review_before_combining=suggestions,
@@ -867,10 +889,12 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
         start_attempt()
     # Never evaluate project config in preview, --check, or from the routing helper.
     extras = {}
+    config_start = time.monotonic()
     for job, cached in zip(batch["jobs"], batch["reuse"]):
         flags = tuple(job["flags"])
         if not cached and job["adapter"] == "circus27" and flags not in extras:
             extras[flags] = legacy.configuration(io, batch["command"], root, flags, args.timeout)
+    config_elapsed = time.monotonic() - config_start
     evidence, stats = [], []
     checkpoint = None
     def unchanged(current):
@@ -879,14 +903,20 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
         return (current["state_id"] == state["state_id"] and approvals(current) == batch["approvals"]
                 and io.runtime(root) == batch["runtime"])
 
+    def boundary():
+        require(unchanged(check_route(root, state["change"])), "Batch inputs changed between phases")
+
+    if extras:
+        boundary()
     for job, cached in zip(batch["jobs"], batch["reuse"]):
         # No project code runs between adjacent cache hits. Keep a fresh boundary
         # before each actual launch, before checkpoints and before committing the run.
         if not cached or checkpoint:
             current = check_route(root, state["change"])
             require(current["state_id"] == state["state_id"], "Module changed between groups")
+            if evidence:
+                require(unchanged(current), "Inputs changed before checkpoint or next group")
         if checkpoint:
-            require(unchanged(current), "Inputs changed before checkpoint")
             identifier = checkpoint["evidence"]["id"]
             io.put(io.folder(task, "mutation-backup", identifier) / "checkpoint.json", checkpoint)
             io.journal(task, "QM-PART | " + identifier + " | " + io.key(checkpoint))
@@ -901,9 +931,12 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
                 recheck(state, job, cached)
             item, times = cached, {}
         else:
-            item, times = measure(state, launch, batch["command"], args.timeout, attempts, with_timing=True)
+            item, times = measure(state, launch, batch["command"], args.timeout, attempts,
+                                  with_timing=True, boundary=boundary)
         evidence.append(item)
         stats.append(dict(id=item["id"], tasks=[t["task"] for t in job["targets"]],
+                          edit=io.key([job["source"], job["before"], job["after"]]),
+                          reuse_reason=batch["reuse_reasons"][len(stats)],
                           cached=bool(cached), seconds=times))
         if args.progress:
             count = sum(len(row["tasks"]) for row in stats)
@@ -917,6 +950,9 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
     require(unchanged(latest), "Batch inputs changed")
     result = dict(id=run.name, token=batch["token"], plan=io.key(spec), evidence=evidence,
                   begin=begin, runtime=batch["runtime"], individual=spec.get("individual", []),
+                  runtime_parts=batch["runtime_parts"], runtime_seconds=round(batch["runtime_seconds"], 6),
+                  kit=handoff.KIT_VERSION, schema=handoff.RECEIPT_VERSION,
+                  timings=dict(batch["timings"], configuration=round(config_elapsed, 6)),
                   transfer=batch["transfer"],
                   files=state["files_id"], contract=state["plan_id"],
                   lines={t["task"]: batch["tasks"][t["task"]]["index"]
@@ -996,6 +1032,30 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
                 files_id=state["files_id"], plan_id=state["plan_id"])
 
 
+def individual_plan(state, label, name):
+    """Prepare paths and literals only. Never write a journal entry or predict an outcome."""
+    root, task = Path(state["module"]), Path(state["task"])
+    rows = task_map(Path(state["directory"]) / "tasks.md")
+    require(label in rows and (not partial_evidence(state) or rows[label]["done"]), "Check task and route")
+    require(isinstance(name, str) and name.isprintable() and "|" not in name, "Use --source with a relative path")
+    row = rows[label]
+    require(sum(r["file"] == row["file"] and r["name"].casefold() == row["name"].casefold()
+                for r in rows.values()) == 1, "Ambiguous Jest name under case-insensitive filtering")
+    source = implementation(root, name, jest_inputs(root) | {root / r["file"] for r in rows.values()})
+    test = path_in_module(root, row["file"])
+    require(not source.samefile(test), "Cannot mutate the test itself")
+    identifier = uuid.uuid4().hex
+    folder = io.local(task / "mutation-individual" / identifier)
+    require(not folder.exists(), "Use a new individual folder")
+    begin = io.file(Path(state["reports"]["begin"]["path"])).name
+    key = "I-" + identifier + " | " + name
+    return dict(status="preview", task=label, id=identifier, source=name, file=row["file"], level=row["level"],
+                pattern="^" + re.sub(r"([\\^$.|?*+(){}\[\]])", r"\\\1", row["name"]) + "$",
+                folder=str(folder), reports={p: str(folder / (p + ".json")) for p in PHASES},
+                opened="АКТИВНА | " + key + " | " + begin + " | " + state["files_id"],
+                closed="СНЯТА | " + key)
+
+
 def individual_proof(state, row, data, log, protected=None):
     root, task = Path(state["module"]), Path(state["task"])
     begin = io.file(Path(state["reports"]["begin"]["path"]))
@@ -1073,6 +1133,8 @@ def verified_targets(state, *, strict=False, files=None, bindings=None):
     require(expected == actual, "Unverified mutation targets: " + ", ".join(sorted(expected ^ actual)))
     if bindings is not None:
         bindings.update(runtime=result["runtime"] if result else None, manual=identifiers, apply_body=body,
+                        expected_cases=[(str(Path(state["module"]) / row["file"]), tuple(row["ancestors"]), row["title"])
+                                        for row in rows.values() if row["done"]],
                         planned=[(str(Path(state["module"]) / row["file"]),
                                   "integration" if row["level"] == "int" else "unit")
                                  for row in rows.values() if row["done"]])
@@ -1144,6 +1206,8 @@ def main():
     parser.add_argument("--fresh", action="store_true", help="ignore previous evidence")
     parser.add_argument("--record", action="store_true", help="save a probe under the current approved begin")
     mode = parser.add_mutually_exclusive_group()
+    parser.add_argument("--source", help="Module-relative implementation file for --individual-plan")
+    mode.add_argument("--individual-plan", metavar="TASK", help="Preview one individual mutation without writes")
     mode.add_argument("--probe", action="store_true", help="inspect local Jest without running it")
     mode.add_argument("--suite-evidence", choices=("unit", "integration", "both"), help="measure full Jest 27 suites")
     mode.add_argument("--execute", metavar="PREVIEW", help="run the approved preview")
@@ -1154,6 +1218,9 @@ def main():
     require(0 < args.timeout <= 3600, "Invalid timeout")
     root = Path.cwd().resolve()
     require(not args.record or args.probe, "--record requires --probe")
+    require((args.individual_plan is None) == (args.source is None), "Use --individual-plan and --source together")
+    if args.individual_plan is not None:
+        return individual_plan(check_route(root, args.change), args.individual_plan, args.source)
     if args.probe:
         return record_probe(root, args.change) if args.record else probe(root)
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

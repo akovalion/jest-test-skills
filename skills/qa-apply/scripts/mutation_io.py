@@ -338,13 +338,58 @@ def digest_file(path):
     return result.hexdigest()
 
 
-def runtime(root):
+class RuntimeMismatch(ValueError):
+    """Diagnostics must never turn a failed equality check into approval."""
+
+    def __init__(self, saved, current):
+        # No separate hash of environment variables is stored. Infer an environment
+        # change only when every other component is known and identical.
+        self.components = ["unknown"]
+        if isinstance(saved, dict) and saved.keys() == current.keys() and current and all(
+                isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) for v in saved.values()):
+            self.components = [k for k in current if current[k] != saved[k]] or ["process"]
+        super().__init__("Node, environment or dependencies changed (" + ", ".join(self.components) + ")")
+
+
+class RuntimeUnavailable(ValueError):
+    def __init__(self, component):
+        self.components = [component]
+        super().__init__("Cannot verify runtime: " + component)
+
+
+def verified_runtime(root, parts=None):
+    """Distinguish unavailable environment from a failed assertion or journal check."""
+    try:
+        return runtime(root, parts)
+    except (OSError, ValueError, RuntimeError) as error:
+        if os.getenv("NODE_OPTIONS"):
+            component = "process"
+        elif not (root / "node_modules/jest/bin/jest.js").is_file():
+            component = "dependencies"
+        elif not shutil.which("node"):
+            component = "launcher"
+        else:
+            component = "unknown"
+        raise RuntimeUnavailable(component) from error
+
+
+def runtime(root, parts=None, timings=None):
+    start = time.monotonic()
     command = executable(root)
     here = Path(__file__).resolve()
     helpers = (here, here.with_name("mutation_runner.py"), here.parents[2]/"unit-tests/scripts/mutation_check.py",
                here.with_name("circus27.py"), here.with_name("circus27.cjs"), here.with_name("assertions27.cjs"))
-    return key([command, digest_file(Path(command[0])), environment(), dependency_hash(root),
-                [digest_file(file(p)) for p in helpers]])
+    binary = digest_file(Path(command[0]))
+    ready = time.monotonic()
+    dependencies = dependency_hash(root)
+    measured = time.monotonic()
+    checks = [digest_file(file(p)) for p in helpers]
+    if timings is not None:
+        timings.update(dependencies=round(measured-ready, 6),
+                       runtime_files=round(ready-start+time.monotonic()-measured, 6))
+    if parts is not None:
+        parts.update(launcher=key(command), node=binary, dependencies=dependencies, helpers=key(checks))
+    return key([command, binary, environment(), dependencies, checks])
 
 
 def read_journal(task):
@@ -428,12 +473,16 @@ def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, jou
     notes = load(run / "assessment.json")
     missing = set(result.get("individual", [])) - set(manual)
     require(not missing, "Missing individual evidence: " + ", ".join(sorted(missing)))
-    measured = runtime(Path(state["module"]))
-    require(measured == result["runtime"], "Node, environment or dependencies changed")
+    parts = {}
+    measured = verified_runtime(Path(state["module"]), parts)
+    if measured != result["runtime"]:
+        raise RuntimeMismatch(result.get("runtime_parts"), parts)
+    if "runtime_parts" in result:
+        require(parts == result["runtime_parts"], "Invalid runtime diagnostics")
     require((result["files"] == state["files_id"] or
-             (checked_packaging_files is not None and result["files"] == checked_packaging_files))
-            and result["contract"] == state["plan_id"],
+             (checked_packaging_files is not None and result["files"] == checked_packaging_files)),
             "Files changed since the mutation batch")
+    require(result["contract"] == state["plan_id"], "Plan changed since the mutation batch")
     tasks = file(Path(state["directory"]) / "tasks.md").read_text(encoding="utf-8").splitlines()
     for label, index in result["lines"].items():
         require(0 <= index < len(tasks) and re.match(r"^\s*[-+*]\s+\[[xX]\]\s+" +

@@ -14,6 +14,11 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def unique(pairs):
+    require(len(pairs) == len(dict(pairs)), "Duplicate JSON key in mutation evidence")
+    return dict(pairs)
+
+
 def digest(path):
     require(path.is_file() and not path.is_symlink(), 'Нужен обычный файл ' + str(path))
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -116,22 +121,32 @@ def inspect(args):
     hashes = [digest(p) for p in snapshots]
     require(hashes[0] == hashes[2], 'Исходник не совпал с оригиналом')
     require(hashes[1] != hashes[0], 'Копия мутации совпала с оригиналом')
-    started = []
+    started, report_hashes = [], []
+    previous_end = None
     positions = []
     targets = getattr(args, 'targets', None)
     strict = targets is not None
     if not strict:
         targets = [{'name': args.name}]
     for index, path in enumerate(reports):
-        data = json.loads(path.read_text(encoding='utf-8'))
+        require(path.is_file() and not path.is_symlink(), 'Нужен обычный файл ' + str(path))
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        report_hashes.append(hashlib.sha256(raw).hexdigest())
         if getattr(args, "supplement", None):
             data = args.supplement(path, data)
         ts = data.get('startTime')
         require(type(ts) in (int, float) and ts > 0 and ts >= getattr(args, 'since', 0),
                 'Нет времени начала прогона или результат устарел')
+        saved_at = path.stat().st_mtime_ns // 1_000_000 + 10
+        require(ts <= saved_at, "Mutation starts after its saved report")
+        require(previous_end is None or previous_end <= ts, "Overlapping mutation phases")
         started.append(ts)
         red = index == 1
         matches = check_stage(data, args.file, targets, red, strict, individual=getattr(args, 'individual', False))
+        previous_end = data["testResults"][0].get("endTime")
+        require(previous_end is None or type(previous_end) in (float, int) and ts <= previous_end <= saved_at,
+                "Invalid endTime for mutation phase")
         if strict:
             positions.append({a['fullName']: a['location'] for a in data['testResults'][0]['assertionResults']
                               if a['fullName'] in matches})
@@ -139,9 +154,10 @@ def inspect(args):
             matchers = matches
     require(started[0] < started[1] < started[2], 'Запуски устарели или перепутаны')
     require(not strict or positions[0] == positions[1] == positions[2], 'Тест сменил позицию')
+    require(report_hashes == [digest(p) for p in reports], "Mutation report changed during validation")
     selected = dict(tests=matchers) if strict else dict(test=args.name, matcher=matchers[args.name])
     return dict(**selected, original_sha256=hashes[0],
-                mutant_sha256=hashes[1], restored=True, reports=[digest(p) for p in reports],
+                mutant_sha256=hashes[1], restored=True, reports=report_hashes,
                 manual_check='Сверь diff, проверяемый THEN, failureMessages и место ошибки')
 
 
@@ -169,7 +185,7 @@ def main():
             adapter, io = helper("circus27"), helper("mutation_io")
             args.supplement = lambda path, data: adapter.supplement(io, path, data)
         if args.targets is not None:
-            args.targets = json.loads(args.targets.read_text(encoding="utf-8"))
+            args.targets = json.loads(args.targets.read_text(encoding="utf-8"), object_pairs_hook=unique)
             require(isinstance(args.targets, list) and all(isinstance(t, dict)
                     and type(t.get('line')) is int and t['line'] > 0 and t.get('matcher') and t.get('name')
                     for t in args.targets), 'Неверный список целей')

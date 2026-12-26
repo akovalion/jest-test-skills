@@ -29,6 +29,14 @@ class Delivery(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.root = home / "example"
+        # Manual-only delivery now measures the launcher and installed files. No project code runs.
+        bin_dir = home / "mock-bin"
+        bin_dir.mkdir()
+        (bin_dir / "node").symlink_to(sys.executable)
+        os.environ.update(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""), NODE_OPTIONS="")
+        fixture = self.root / "node_modules/jest/bin/jest.js"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("throw Error('must never be run')")
         self.folder = self.root / "openspec/changes/price"
         delta = self.folder / "specs/cost"
         delta.mkdir(parents=True)
@@ -419,6 +427,7 @@ class Delivery(unittest.TestCase):
         test = self.root / "price.test.js"
         test.write_text(test.read_text() + "\n")
         self.proof = manual_evidence(self.state())
+        run_evidence(self.task, refresh=True)
         state, key = self.draft(body)
         self.assertEqual(flow.deliver(state, key, CLOCK)["route"]["action"], "review-tests")
         second, _ = review.prepare(self.root, None)
@@ -539,6 +548,10 @@ class Delivery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No new evidence"):
             flow.deliver(state, key, CLOCK)
         data["startTime"] = 1234567
+        copied.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "startTime"):
+            flow.deliver(state, key, CLOCK)
+        data["startTime"] = time.time_ns() // 1_000_000
         copied.write_text(json.dumps(data))
         self.assertEqual(flow.deliver(state, key, CLOCK)["route"]["action"], "review-tests")
         self.assertEqual(review.prepare(self.root, None)[0]["pending"], ["E1"])

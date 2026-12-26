@@ -183,23 +183,23 @@ def task_problems(path, unique, mapped):
     yield from task_problems_from_rows(task_rows(path), unique, mapped)
 
 
-def task_problems_from_rows(iterator, unique, mapped):
+def task_problems_from_rows(iterator, unique, mapped, *, root=None):
     rows = list(iterator)
-    used = set()
+    used, index = set(), {}
+    # Titles may themselves contain " - " or " в ". Index every possible boundary.
+    for i, (level, cap, body) in enumerate(rows):
+        for split in re.finditer(r"(?= (?:-|в) )", body):
+            index.setdefault((cap or "", body[:split.start()]), []).append((i, level, split.start()))
     for c, r, s in unique:
-        matches = []
-        for i, (level, cap, body) in enumerate(rows):
-            if cap and cap != c:
-                continue
-            for phrase in (f'«{r}» / «{s}»', f'{r} / {s}'):
-                if body.startswith(phrase) and body[len(phrase):].startswith((' - ', ' в ')):
-                    matches.append((i, level, body[len(phrase):].strip()))
-                    break
+        matches = [row for scope in {c, ""} for phrase in (f'«{r}» / «{s}»', f'{r} / {s}')
+                   for row in index.get((scope, phrase), ())]
         label = f'{c} / {r} / {s}'
         if len(matches) != 1 or matches[0][0] in used:
             yield 'Не найдена единственная задача: ' + label
             continue
-        i, level, tail = matches[0]
+        i, level, split = matches[0]
+        suffix = rows[i][2][split:]
+        tail = suffix.strip()
         used.add(i)
         test = mapped.get((c, r, s))
         if test:
@@ -210,6 +210,10 @@ def task_problems_from_rows(iterator, unique, mapped):
             actual = test['file'].replace('\\', '/')
             if not expected or not (actual == expected or actual.endswith('/' + expected)):
                 yield 'Проверь путь теста: ' + label
+            if root is not None:
+                exact = Path(test["file"]).relative_to(root).as_posix()
+                if not any(suffix.startswith(sep + chr(96) + exact + chr(96)) for sep in (" - ", " в ")):
+                    yield "Task must cite the exact suite path under M: " + label
     for i, (_, _, body) in enumerate(rows):
         if i not in used:
             yield 'Задача без однозначного сценария: ' + body
@@ -303,10 +307,13 @@ def compare(args, *, emit=print, details=None):
     current = {(c, r) for c, r, _ in unique}
 
     missing, outside, failed, skipped, known_bugs, ok = [], [], [], [], [], []
-    mapped, duplicates = {}, []
+    mapped, duplicates, by_title = {}, [], {}
+    for test in tests:
+        for ancestor in set(test["ancestors"]):
+            by_title.setdefault((ancestor, test["title"]), []).append(test)
     for c, r, s in unique:
         label = f'{c} / «{r}» / «{s}»'
-        candidates = [t for t in tests if t['title'] == s and r in t['ancestors']]
+        candidates = by_title.get((r, s), ())
         matched = [t for t in candidates if t['ancestors'] == [c, r]]
         if len(matched) > 1:
             duplicates.append(label)
@@ -323,8 +330,8 @@ def compare(args, *, emit=print, details=None):
             ok.append(label)
 
     extra = sorted({f"{t['file']}: «{' › '.join(t['ancestors'])}» › «{t['title']}»"
-                    for t in tests for c, r in current
-                    if c in t['ancestors'] and r in t['ancestors'] and (t['ancestors'] != [c, r] or (c, r, t['title']) not in seen)})
+                    for t in tests for c in t['ancestors'] for r in t['ancestors']
+                    if (c, r) in current and (t['ancestors'] != [c, r] or (c, r, t['title']) not in seen)})
 
     stale = sorted({f"{t['file']}: «{' › '.join(t['ancestors'])}» › «{t['title']}» (требование «{name}» {what})"
                     for t in tests

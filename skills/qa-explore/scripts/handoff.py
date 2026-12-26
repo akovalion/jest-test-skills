@@ -13,6 +13,8 @@ sys.dont_write_bytecode = True
 source = Path(__file__).resolve().with_name('plan_check.py')
 _modules = {}
 _self = sys.modules.get(__name__) if __name__ == '__main__' else None
+KIT_VERSION = "2026.12.26"
+RECEIPT_VERSION = 2
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')
 VERDICTS = {'plan': {'ok', 'changes', 'limited'}, 'begin': {'started'},
@@ -176,6 +178,8 @@ def reports(task, history=None, *, context=None):
                 proof = helper('test-review/scripts/review_scope.py').receipt(Path(row['path']), body)
                 if not proof or proof['result'] != row['result']:
                     raise ValueError('Damaged review receipt')
+                if role == 'tests' and context is not None and proof.get('verified'):
+                    context["targets"] = (proof.get('mutations') or {}).get('targets', [])
                 if 'categories' in proof:
                     row['categories'] = proof['categories']
                 anchor = proof.get('baseline')
@@ -193,6 +197,29 @@ def reports(task, history=None, *, context=None):
                     (role == 'tests' and proof.get('verified') and proof.get('mutations')
                      and proof.get('delivery') == chain.get('apply', {}).get('digest'))))
     return last, chain
+
+
+def blocking_fixes(report):
+    categories = report.get("categories", {})
+    return any(categories.get(k) for k in ("test_fixes", "plan_fixes", "unclassified"))
+
+
+def recheck(state, diagnostics=None):
+    """Is the reviewed input unchanged? Keeping a limitation does not mean approving it."""
+    if ("tests" not in state["current"] or state["questions"].get("pending") or state["questions"].get("issues")
+            or state["reports"]["tests"]["result"] != "ok" and "categories" not in state["reports"]["tests"]):
+        return None
+    if "verify" in state["current"] and state["reports"]["verify"]["result"] == "final":
+        return True
+    try:
+        info, _ = helper("test-review/scripts/review_scope.py").prepare(
+            Path(state["module"]), state["change"], expect="tests")
+        if diagnostics is not None:
+            diagnostics.update(info.get("diagnostic") or {})
+        return (info["mode"] == "existing" and info["report"] == state["reports"]["tests"]["path"]
+                and (info["result"] != "ok" or info.get("evidence_ok") is True))
+    except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, RuntimeError):
+        return False
 
 
 def route(chain, current, questions, pid):
@@ -226,6 +253,8 @@ def route(chain, current, questions, pid):
             return step('check-apply', 'Нет связанного начала Apply. Проверить объём и согласование, не восстанавливать согласие задним числом.')
         return step('qa-apply', 'План принят. До записи согласовать объём и зафиксировать начало.')
     if 'apply' not in current:
+        if 'tests' in chain and 'apply' not in chain:
+            return step('check-apply', 'Есть ревью без сдачи Apply. Сверьте цепочку и восстановите исходный отчёт.')
         # A file edit does not resolve a plan defect or supply an outstanding team decision.
         prior = chain.get('tests', {})
         groups = prior.get('categories', {})
@@ -327,7 +356,7 @@ def checked_update(task, pid, start, sid):
             and data.get('begin') == start['digest'] and data.get('state') == sid)
 
 
-def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, history=None, for_chat=False):
+def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, history=None, for_chat=False, task_status=False):
     base = locate(root, change)
     if "review_mode" in base:
         return base
@@ -385,6 +414,8 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
                                 or chain['plan']['result'] != 'ok'
                                 or not row.get('verified_start')):
             break
+        if role == 'verify' and row['result'] == 'discussion' and blocking_fixes(chain.get("tests", {})):
+            break
         if role == 'verify' and row['result'] == 'final':
             if (base['questions']['block_archive'] or chain['apply']['result'] != 'done'
                     or chain['tests']['result'] != 'ok'):
@@ -430,6 +461,24 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
     if 'begin' in current:
         key = delivery_key(state)
         state['delivery'] = dict(key=key, draft=str(task / ('apply-draft-' + key + '.md')))
+    if for_chat:
+        state['kit'] = KIT_VERSION
+        try:
+            runner = helper('qa-apply/scripts/mutation_runner.py')
+            state['active_mutation'] = runner.unfinished(task)
+            accepted = False
+            if state['active_mutation']:
+                state['route'] = dict(action='recover-mutation', reason='Сначала восстановите исходник по журналу.')
+            elif task_status:
+                unchanged = recheck(state)
+                accepted = unchanged and chain['tests']['result'] == 'ok'
+                if unchanged is False:
+                    state['route'] = dict(action='review-tests', reason='Сверьте актуальность доказательств до продолжения.')
+            state['progress'] = helper('qa-explore/scripts/layout.py').progress(
+                folder, runner, detail=task_status,
+                reviewed=context.get("targets") if accepted else None, version=sid)
+        except (ValueError, OSError, RuntimeError) as error:
+            state['progress_error'] = str(error)
     if for_chat and 'tests' not in chain and history.get('tests'):
         # A new plan supersedes readiness, but cannot close the old reviewer's IDs.
         review = helper('test-review/scripts/review_scope.py')
@@ -439,7 +488,7 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
             proof = dict(open=review.unresolved(history['tests']))
         if proof.get('open'):
             state['pending_tests'] = dict(path=str(previous), categories=review.groups(proof))
-    if context and context["reference"][0]:
+    if context and context.get("reference") and context["reference"][0]:
         candidate = show_candidate(state, inventory, context["reference"])
         if candidate:
             state["show_candidate"] = candidate
@@ -482,10 +531,11 @@ def main():
     parser.add_argument('--change')
     parser.add_argument('--expect', choices=('begin', 'plan', 'tests'))
     parser.add_argument('--plan-id', help='Expected plan_id from the approved version')
+    parser.add_argument('--task-status', action='store_true', help='Include scenario IDs and reviewed state')
     parser.add_argument('--workspace', type=Path, help='Explicitly permitted workspace containing the module')
     args = parser.parse_args()
     module = args.module.resolve(strict=True)
-    state = inspect(module, args.change, for_chat=True)
+    state = inspect(module, args.change, for_chat=True, task_status=args.task_status)
     expect(state, args.expect, args.plan_id)
     state['started'] = started
     if not args.expect or args.workspace:

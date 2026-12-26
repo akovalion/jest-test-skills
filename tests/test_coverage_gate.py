@@ -40,7 +40,7 @@ class ManualListReuse(unittest.TestCase):
         (self.root / "package.json").write_text(json.dumps(dict(scripts={
             "test:unit": "jest", "test:int": "jest --config int.cjs"})))
         self.dependency = self.root / "node_modules/jest/bin/jest.js"
-        self.dependency.parent.mkdir(parents=True)
+        self.dependency.parent.mkdir(parents=True, exist_ok=True)
         self.dependency.write_text("throw Error('fixture')")
         (self.root.parent / "node").symlink_to(sys.executable)
         env = mock.patch.dict(os.environ, PATH=str(self.root.parent), NODE_OPTIONS="")
@@ -121,6 +121,7 @@ class ManualListReuse(unittest.TestCase):
             # Exercise actual writes and restores around the three reports, without touching timestamps.
             time.sleep(.005)
             data["startTime"] = time.time_ns() // 1000000
+            data["testResults"][0]["endTime"] = data["startTime"] + 1
             time.sleep(.005)
             put(path, data)
             if path.stem in ("before", "during"):

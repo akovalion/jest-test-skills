@@ -10,13 +10,13 @@
 
 ## 1. Отдельный конфиг Jest
 
-Интеграционные тесты медленнее модульных и требуют БД - их держат отдельно: свой конфиг или проект в `projects`, свой шаблон имён, свой скрипт.
+Для автономного модуля используй [правила размещения](../../unit-tests/references/module.md), раздел 3. Пример для тестовой папки `test` и сценария с БД. Для публичного стыка без БД пропусти её настройку и хуки.
 
 ```js
-// jest.integration.config.js
+// test/jest.integration.config.cjs
 module.exports = {
   testEnvironment: 'node',
-  rootDir: __dirname,
+  rootDir: '..',
   testMatch: ['<rootDir>/test/integration/**/*.int.test.js'],
   globalSetup: '<rootDir>/test/integration/global-setup.js',
   globalTeardown: '<rootDir>/test/integration/global-teardown.js',
