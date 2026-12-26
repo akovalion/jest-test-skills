@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 source = Path(__file__).resolve().with_name('plan_check.py')
 _modules = {}
 _self = sys.modules.get(__name__) if __name__ == '__main__' else None
-KIT_VERSION = "2026.12.26"
+KIT_VERSION = "2026.12.26.1"
 RECEIPT_VERSION = 2
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')

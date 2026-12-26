@@ -119,6 +119,7 @@ class Standalone(unittest.TestCase):
     def exercise(self, name, adapter):
         if not os.getenv(name):
             self.skipTest("Provide " + name + " for the offline Jest fixture")
+        self.env.update(QWEN_CODE_SESSION_ID="author", QWEN_CODE_PROMPT_ID="preview")
         shutil.copytree(Path(os.environ[name]), self.module / "node_modules", symlinks=True)
         if adapter == "circus27":
             (self.module / "package.json").write_text(json.dumps(dict(name="price", scripts={
@@ -162,6 +163,7 @@ class Standalone(unittest.TestCase):
             preview = self.cli(RUN)
         self.assertEqual(preview["adapter"], adapter)
         self.assertEqual((preview["planned_launches"],preview["saved_by_grouping"]),(3,3))
+        self.env["QWEN_CODE_PROMPT_ID"] = "execute"
         result = self.cli(RUN, "--execute", preview["preview"])
         self.assertEqual(result["launches"],3)
         self.assertEqual(self.source.read_text(), self.original)
@@ -174,6 +176,7 @@ class Standalone(unittest.TestCase):
         journal = self.task / "mutations.md"
         saved = journal.read_bytes()
         runs = set((self.task / "mutation-runs").iterdir())
+        self.env["QWEN_CODE_SESSION_ID"] = "reviewer"
         cached = self.cli(RUN)
         self.assertEqual((cached["existing_run"], cached["planned_launches"]), (result["run"], 0))
         replay = self.cli(RUN, "--execute", cached["preview"])

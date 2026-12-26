@@ -185,7 +185,8 @@ def critical():
 def environment():
     # Keep application inputs. Ephemeral coordinator IDs are neither passed nor hashed.
     skip = ("_", "SHLVL", "OLDPWD", "MANPATH", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "GIGACODE_TOOL_CALL_ID",
-            "TERM_SESSION_ID", "ITERM_SESSION_ID", "VSCODE_IPC_HOOK_CLI")
+            "TERM_SESSION_ID", "ITERM_SESSION_ID", "VSCODE_IPC_HOOK_CLI",
+            "QWEN_CODE_SESSION_ID", "QWEN_CODE_PROMPT_ID")
     return {k: v for k, v in os.environ.items() if k not in skip}
 
 
