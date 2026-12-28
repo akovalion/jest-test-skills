@@ -380,7 +380,10 @@ def template(state):
         groups.append(dict(source=spec["source"], before=spec["before"], after=spec["after"], reuse=reuse,
                            targets=[dict(task=label, contract=contract_id(label, row),
                                          line=None, matcher=None, then=spec["effect"])]))
-    return dict(status="draft", excluded=excluded, draft=dict(plan_id=state["plan_id"], adapter="auto", groups=groups))
+    return dict(status="draft", excluded=excluded,
+                matcher_guide=dict(batch=checker.DIRECT, exact_diagnostic=sorted(checker.DETAILS),
+                                   inspect=[".not", "toThrow", "toThrowError"], other="individual"),
+                draft=dict(plan_id=state["plan_id"], adapter="auto", groups=groups))
 
 
 def group_key(job):
@@ -403,6 +406,7 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
     require(isinstance(manual, list) and all(isinstance(t, str) and t in tasks for t in manual)
             and len(set(manual)) == len(manual), "Expected distinct task numbers for individual checks")
     seen, jobs, flags_by_level, test_lines = set(manual), [], {}, {}
+    incompatible = []
     selectors = {}
     for entry in tasks.values():
         selector = entry["file"], entry["name"].casefold()
@@ -459,9 +463,11 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
                     and re.fullmatch(r"[a-zA-Z]\w*", t["matcher"])
                     and isinstance(t["then"], str) and len(t["then"].strip()) >= 8,
                     "Expected test path, assertion line, matcher and THEN")
-            line = lines[t["line"] - 1]
-            require(len(re.findall(r"\." + re.escape(t["matcher"]) + r"\s*\(", line)) == 1
-                    and ".not." not in line, "Ambiguous matcher. Check individually")
+            line = checker.assertion_context(lines, t["line"])
+            mode, reason = checker.matcher_route(t["matcher"], line)
+            if mode not in ("batch", "batch-detail"):
+                action = "inspect" if hook else mode
+                incompatible.append(f'{t["task"]} {row["file"]}:{t["line"]} {action} - {reason}')
             require(not source.samefile(test), "Cannot mutate the test itself")
             targets.append(dict(t, name=row["name"], ancestors=row["ancestors"], title=row["title"]))
         require(len(set(t["name"].casefold() for t in targets)) == len(targets), "Duplicate test names")
@@ -476,6 +482,7 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
             require(group["reuse"] == "never" and len(targets) == 1, "Use a fresh single hook per group")
             job["hook"] = True
         jobs.append(job)
+    require(not incompatible, "Jest не запускался. Сверь способ проверки до запуска. " + " | ".join(incompatible))
     require_family(tasks, seen - set(manual))
     if any(row.get("contract", {}).get("hook") for row in tasks.values()):
         hook_settings(root, package)
@@ -1079,7 +1086,14 @@ def overview(batch):
         if len({t["name"].casefold() for t in targets}) != len(targets):
             entry.update(possible_savings=None, blocked="Duplicate merged test names")
         suggestions.append(entry)
+    checks = {}
+    for job in jobs:
+        for target in job["targets"]:
+            checks.setdefault(target["matcher"], []).append(target["task"])
     return dict(preview=batch["preview"], retry_of=batch.get("retry_of"), groups=len(jobs), adapter=jobs[0]["adapter"],
+                checks=[dict(matcher=m, tasks=ids, mode=mode, reason=reason)
+                        for m, ids in checks.items()
+                        for mode, reason in [checker.batch_description(m)]],
                 existing_run=batch.get("existing_run"), timings=batch.get("timings", {}),
                 reuse_reasons=batch.get("reuse_reasons", []),
                 individual=batch.get("individual", []),
@@ -1307,7 +1321,7 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
                 files_id=state["files_id"], plan_id=state["plan_id"])
 
 
-def individual_plan(state, label, name):
+def individual_plan(state, label, name, matcher=None, line=None):
     """Prepare paths and literals only. Never write a journal entry or predict an outcome."""
     root, task = Path(state["module"]), Path(state["task"])
     rows = targets(task_map(Path(state["directory"]) / "tasks.md"))
@@ -1321,19 +1335,28 @@ def individual_plan(state, label, name):
     source = implementation(root, name, jest_inputs(root) | {root / r["file"] for r in rows.values()})
     test = path_in_module(root, row["file"])
     require(not source.samefile(test), "Cannot mutate the test itself")
+    check = dict(mode="unconfirmed", reason="Укажи --matcher и --line до запуска")
+    if matcher is not None or line is not None:
+        lines = test.read_text(encoding="utf-8").splitlines()
+        require(isinstance(matcher, str) and re.fullmatch(r"[a-zA-Z]\w*", matcher)
+                and type(line) is int and 0 < line <= len(lines), "Expected --matcher and --line")
+        route, reason = checker.matcher_route(matcher, checker.assertion_context(lines, line))
+        require(route != "inspect", f"{label} inspect - {reason}")
+        check = dict(mode="individual", matcher=matcher, line=line, batch=route, reason=reason)
     identifier = uuid.uuid4().hex
     folder = io.local(task / "mutation-individual" / identifier)
     require(not folder.exists(), "Use a new individual folder")
     begin = io.file(Path(state["reports"]["begin"]["path"])).name
     key = "I-" + identifier + " | " + name
     return dict(status="preview", task=label, id=identifier, source=name, file=row["file"], level=row["level"],
+                check=check, planned_launches=3,
                 pattern="^" + re.sub(r"([\\^$.|?*+(){}\[\]])", r"\\\1", row["name"]) + "$",
                 folder=str(folder), reports={p: str(folder / (p + ".json")) for p in PHASES},
                 opened="АКТИВНА | " + key + " | " + begin + " | " + state["files_id"],
                 closed="СНЯТА | " + key)
 
 
-def individual_proof(state, row, data, log, protected=None):
+def individual_proof(state, row, data, log, protected=None, *, on_failure=None):
     root, task = Path(state["module"]), Path(state["task"])
     begin = io.file(Path(state["reports"]["begin"]["path"]))
     label, identifier = data["task"], data["id"]
@@ -1347,9 +1370,10 @@ def individual_proof(state, row, data, log, protected=None):
     require(not source.samefile(test), "Cannot mutate the test itself")
     lines = test.read_text(encoding="utf-8").splitlines()
     line, matcher = data["line"], data["matcher"]
-    require(type(line) is int and 0 < line <= len(lines) and re.fullmatch(r"[a-zA-Z]\w*", matcher)
-            and len(re.findall(r"\." + re.escape(matcher) + r"\s*\(", lines[line-1])) == 1,
+    require(type(line) is int and 0 < line <= len(lines) and re.fullmatch(r"[a-zA-Z]\w*", matcher),
             "Ambiguous matcher in " + row["file"])
+    route, reason = checker.matcher_route(matcher, checker.assertion_context(lines, line))
+    require(route != "inspect", f"{label} inspect - {reason}")
     key = "I-" + identifier + " | " + data["source"]
     opened = "АКТИВНА | " + key + " | " + begin.name + " | " + state["files_id"]
     closed = "СНЯТА | " + key
@@ -1370,10 +1394,12 @@ def individual_proof(state, row, data, log, protected=None):
         require(original.count(old) == 1 and mutant == original.replace(old, new, 1),
                 "Individual mutation differs from plan")
     reports = {phase:io.file(folder / (phase+".json")) for phase in PHASES}
-    target = dict(name=row["name"], title=row["title"], ancestors=row["ancestors"], matcher=matcher, line=line)
+    target = dict(name=row["name"], title=row["title"], ancestors=row["ancestors"], matcher=matcher, line=line,
+                  task=label)
     extras = [folder / (p + ".json" + suffix) for p in PHASES for suffix in (".circus", ".assertions")]
     adapter = any(io.local(p).exists() for p in extras)
     proof = checker.inspect(argparse.Namespace(source=source, file=test, targets=[target], individual=True,
+                on_failure=on_failure if contract else None,
                 original=io.file(folder / "source.orig"), changed=io.file(folder / "source.mutant"),
                 codes=data["codes"], supplement=(lambda path, report: legacy.supplement(io, path, report))
                 if adapter else None, since=max(begin.stat().st_mtime_ns, test.stat().st_mtime_ns)//1000000, **reports))
@@ -1382,12 +1408,13 @@ def individual_proof(state, row, data, log, protected=None):
     return proof
 
 
-def verified_targets(state, *, strict=False, files=None, bindings=None):
+def verified_targets(state, *, strict=False, files=None, bindings=None, on_failure=None):
     """Every checked scenario must have exactly one current, attributable proof."""
     task = Path(state["task"])
     log = io.read_journal(task)
     require(not unfinished(task, log), "Unresolved mutation. Inspect mutations.md")
-    rows = targets(task_map(io.file(Path(state["directory"]) / "tasks.md")))
+    original_rows = task_map(io.file(Path(state["directory"]) / "tasks.md"))
+    rows = targets(original_rows)
     expected = {k for k, row in rows.items() if row["done"]}
     manual, identifiers, protected = {}, {}, None
     body = io.file(Path(state["reports"]["apply"]["path"])).read_text(encoding="utf-8")
@@ -1402,7 +1429,8 @@ def verified_targets(state, *, strict=False, files=None, bindings=None):
             root = Path(state["module"])
             protected = jest_inputs(root) | {root / row["file"] for row in rows.values()}
         try:
-            manual[data["task"]] = individual_proof(state, rows[data["task"]], data, log, protected)
+            manual[data["task"]] = individual_proof(state, rows[data["task"]], data, log, protected,
+                                                    on_failure=on_failure)
             identifiers[data["id"]] = data["source"]
         except (ValueError, KeyError, TypeError, OSError, AttributeError, IndexError) as err:
             raise ValueError(f"Check individual evidence for {data['task']}: {err}") from err
@@ -1411,12 +1439,16 @@ def verified_targets(state, *, strict=False, files=None, bindings=None):
         return assess(state, run, argparse.Namespace(accept=False), files, result=result, measured=measured, journal=log)
 
     result = io.delivery(state, manual=manual, assess=semantic_check if strict else None,
-                         journal_lines=log, body=body)
+                         journal_lines=log, body=body, on_failure=on_failure)
     covered = set(result["lines"]) if result else set()
     require(not covered.intersection(manual), "Duplicate batch and individual targets")
     actual = covered.union(manual)
     require(expected == actual, "Unverified mutation targets: " + ", ".join(sorted(expected ^ actual)))
     if bindings is not None:
+        if on_failure:
+            bindings["review_rows"] = {
+                k:dict(rows[k], scenario=original_rows[rows[k].get("parent", k)]["title"])
+                for k in sorted(actual) if "contract" in rows[k]}
         bindings.update(runtime=result["runtime"] if result else None, manual=identifiers, apply_body=body,
                         expected_cases=[(str(Path(state["module"]) / row["file"]), tuple(row["ancestors"]), row["title"])
                                         for row in rows.values() if row["done"]],
@@ -1498,6 +1530,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     parser.add_argument("--source", help="Module-relative implementation file for --individual-plan")
     mode.add_argument("--individual-plan", metavar="TASK", help="Preview one individual mutation without writes")
+    parser.add_argument("--matcher", help="Individual Jest matcher without the dot")
+    parser.add_argument("--line", type=int, help="Individual assertion line")
     mode.add_argument("--probe", action="store_true", help="inspect local Jest without running it")
     mode.add_argument("--template", action="store_true", help="read-only skeleton for the approved tasks")
     mode.add_argument("--suite-evidence", choices=("unit", "integration", "both"), help="measure full Jest 27 suites")
@@ -1510,10 +1544,11 @@ def main():
     root = Path.cwd().resolve()
     require(not args.record or args.probe, "--record requires --probe")
     require((args.individual_plan is None) == (args.source is None), "Use --individual-plan and --source together")
+    require(args.individual_plan is not None or args.matcher is args.line is None, "Use --individual-plan for matcher options")
     if args.template:
         return template(check_route(root, args.change))
     if args.individual_plan is not None:
-        return individual_plan(check_route(root, args.change), args.individual_plan, args.source)
+        return individual_plan(check_route(root, args.change), args.individual_plan, args.source, args.matcher, args.line)
     if args.probe:
         return record_probe(root, args.change) if args.record else probe(root)
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

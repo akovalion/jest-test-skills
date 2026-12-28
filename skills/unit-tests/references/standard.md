@@ -71,9 +71,9 @@ export const buildCartItem = (overrides: Partial<CartItem> = {}): CartItem => ({
 | Что | Как |
 |---|---|
 | примитив | `toBe` |
-| объект, массив | `toEqual` целиком; `toMatchObject` - только если остальные поля правда не важны |
+| объект, массив | `toStrictEqual` для точной структуры, включая ключи с undefined и пропуски в массиве. `toEqual` при допустимых различиях прототипа, `toMatchObject` при свободных остальных полях. Для запрета любых лишних собственных ключей проверь их состав отдельно |
 | дробное число | `toBeCloseTo(x, 2)` |
-| ошибка | проверяй гарантированные контрактом поля. Если заданы класс и код, проверь оба. Если задан только класс, достаточно `toThrow(PricingError)` |
+| ошибка | проверяй гарантированные контрактом поля. Если заданы класс и код, проверь оба. Если задан только класс, достаточно `toThrow(PricingError)`. Несколько признаков сверяй у одной ошибки. При выборе цели мутации сверь [поддерживаемые формы](mutation.md). |
 | ответ API | статус и тело вместе: `expect({ status: res.status, body }).toEqual({ status: 201, body: {...} })` |
 | сохранённые данные | через API (GET после POST); чего API не показывает - запрос в БД по своему id или запись фейка, `toEqual` |
 | элемент на экране | матчеры jest-dom: `toBeInTheDocument`, `toHaveTextContent`, `toBeDisabled` |
@@ -126,8 +126,15 @@ describe('calculateOrderTotal', () => {
   it('отклоняет отрицательную цену и называет артикул', () => {
     const items = [buildCartItem({ sku: 'BAD-1', price: -1 })];
 
-    expect(() => calculateOrderTotal(items, 'regular')).toThrow(PricingError);
-    expect(() => calculateOrderTotal(items, 'regular')).toThrow('BAD-1');
+    let failure: unknown;
+    try {
+      calculateOrderTotal(items, 'regular');
+    } catch (error) {
+      failure = error;
+    }
+
+    expect(failure).toBeInstanceOf(PricingError);
+    expect(failure).toMatchObject({ message: expect.stringContaining('BAD-1') });
   });
 
   describe('для клиента gold', () => {

@@ -24,6 +24,118 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Confirmed on both Jest 27 (circus sidecar, no message in matcherResult)
+# and 30 (native). Other formats require a separate check, never a guess.
+DETAILS = {
+    'toHaveBeenCalledWith': '...expected',
+    'toHaveBeenNthCalledWith': 'n, ...expected',
+    'toMatchObject': 'expected', 'toHaveLength': 'expected', 'toBeInstanceOf': 'expected',
+}
+DIRECT = ('toBe', 'toStrictEqual', 'toEqual', 'toHaveBeenCalledTimes')
+
+
+def assertion_context(lines, line):
+    """Include a split expect chain without scanning a large test file for each row."""
+    start = line - 1
+    while start > 0 and line - start < 16 and not re.search(r'\bexpect\s*\(', lines[start]):
+        previous = lines[start-1].strip()
+        if previous.endswith((';', '{', '}')):
+            break
+        start -= 1
+    return '\n'.join(lines[start:line])
+
+
+def batch_description(matcher):
+    if matcher in DETAILS:
+        return 'batch-detail', 'Требуются точный заголовок Jest, различие значений и строка'
+    return 'batch', 'Проверяются результат ожидания и точная строка'
+
+
+def matcher_route(matcher, line):
+    """Select the evidence path, independently of whether a test is valid Jest."""
+    row = line.splitlines()[-1] if line else ''
+    pattern = r'\.' + re.escape(matcher) + r'\s*\('
+    found = list(re.finditer(pattern, row))
+    if len(found) != 1:
+        return 'inspect', 'Укажи строку с одним целевым ожиданием'
+    prefix = line[:len(line)-len(row)+found[0].start()]
+    # Quoted values may themselves contain // (URLs) or comment delimiters.
+    prefix = re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|/\*.*?\*/|//[^\n]*""",
+                    " ", prefix, flags=re.S)
+    if re.search(r'\.\s*not\s*$', prefix):
+        return 'inspect', 'Инверсия pass. Для запрета вызова проверь toHaveBeenCalledTimes(0)'
+    if matcher in ('toThrow', 'toThrowError'):
+        return 'inspect', 'Стек может начинаться с создания ошибки. Проверь один пойманный объект и его свойства'
+    if matcher not in ('toBe', 'toEqual', 'toStrictEqual') and re.search(r'\.\s*(rejects|resolves)\s*$', prefix):
+        return 'inspect', 'Сверь свойство одного полученного значения или одной перехваченной ошибки без инверсии'
+    arguments = row[found[0].end():]
+    if matcher in ('toHaveBeenCalledWith', 'toHaveBeenNthCalledWith'):
+        values = arguments.partition(',')[2] if matcher == 'toHaveBeenNthCalledWith' else arguments
+        if re.match(r'\s*(?:\{|\[|expect\.)', values):
+            return 'inspect', 'Возможен многострочный diff аргументов. Сверь локальный снимок на границе вызова'
+    if matcher == 'toHaveBeenNthCalledWith' and not re.match(r'\s*1\s*,', arguments):
+        return 'individual', 'Пакетный образец подтверждён только для первого и единственного вызова'
+    if matcher in DETAILS or matcher in DIRECT:
+        return batch_description(matcher)
+    return 'individual', 'Нет подтверждённого пакетного формата. Сверь исходный отчёт и точную строку'
+
+
+def exact_detail(wanted, message, result, *, individual=False):
+    """The target name alone cannot override contradictory Jest diagnostics."""
+    text = re.split(r'\r?\n\s*at ', message, maxsplit=1)[0].rstrip()
+    if 'message' in result and (not isinstance(result['message'], str) or result['message'].rstrip() != text):
+        return False
+    spy = wanted in ('toHaveBeenCalledWith', 'toHaveBeenNthCalledWith')
+    receiver = (r'(?:jest\.fn\(\)|[^()\r\n]+)' if individual else r'jest\.fn\(\)') if spy else 'received'
+    header = r'expect\(' + receiver + r'\)\.' + re.escape(wanted) + r'\(' + re.escape(DETAILS[wanted]) + r'\)\n\n'
+    intro = re.match(header, text)
+    if not intro:
+        return False
+    body = text[intro.end():]
+    if spy:
+        prefix = r'n: ([1-9][0-9]*)\n' if wanted == 'toHaveBeenNthCalledWith' else ''
+        absent = re.fullmatch(prefix + r'Expected: ([^\n]+)\n\nNumber of calls: 0', body)
+        if absent:
+            return bool(individual or not prefix or absent[1] == '1')
+        match = re.fullmatch(prefix + r'Expected: (.+)\nReceived: (.+)\n\nNumber of calls: 1', body)
+        if match:
+            return (not prefix or match[1] == '1') and match.groups()[-2].strip() != match.groups()[-1].strip()
+        # Multiple calls require manual review of the individual history and ordinal.
+        many = re.fullmatch(prefix + r'Expected: ([^\n]+)\nReceived\n((?:[^\n]+\n)+)\nNumber of calls: ([1-9][0-9]*)', body)
+        if not individual or not many:
+            return False
+        expected, calls, count = many.groups()[-3:]
+        seen, marked = set(), []
+        for call in calls.splitlines():
+            item = re.fullmatch(r'(->)? +([1-9][0-9]*): (.+)', call)
+            if not item or item[2] in seen or int(item[2]) > int(count):
+                return False
+            seen.add(item[2])
+            if item[1]:
+                marked.append(item[2])
+            if (not prefix or item[1]) and item[3].strip() == expected.strip():
+                return False
+        if prefix and int(many[1]) > int(count):
+            return not marked and count in seen
+        return marked == ([many[1]] if prefix else [])
+    if wanted == 'toMatchObject':
+        counts = re.match(r'- Expected  - ([1-9][0-9]*)\n\+ Received  \+ ([1-9][0-9]*)\n\n', body)
+        if not counts:
+            return False
+        diff = body[counts.end():].splitlines()
+        minus = [s[2:] for s in diff if s.startswith('- ')]
+        plus = [s[2:] for s in diff if s.startswith('+ ')]
+        return str(len(minus)) == counts[1] and str(len(plus)) == counts[2] and minus != plus
+    if wanted == 'toBeInstanceOf' and re.fullmatch(
+            r'Expected constructor: \w+\n\nReceived value has no prototype\nReceived value: (?:null|undefined)', body):
+        return True
+    pattern = (r'Expected length: (0|[1-9][0-9]*)\nReceived length: (0|[1-9][0-9]*)\n'
+               r'Received (?:array|string|object|value): +[^\n]+' if wanted == 'toHaveLength'
+               else r'Expected constructor: (\w+)\nReceived constructor: (\w+)')
+    match = re.fullmatch(pattern, body)
+    return bool(match and match[1] != match[2])
+
+
 def check_stage(data, file, targets, red, strict=True, *, individual=False):
     """Check all targets and no other executed tests in a single Jest report."""
     expected = {target['name']: target for target in targets}
@@ -92,7 +204,11 @@ def check_stage(data, file, targets, red, strict=True, *, individual=False):
                         ('message' not in result or result['message'] == counts[0]),
                         'Нет однозначного расхождения числа вызовов')
                 matcher = wanted
-            elif not matcher and individual and re.match(r'expect\([^\n]*?\)\.(?:not\.)?' + re.escape(wanted) + r'\(', message):
+            elif wanted in DETAILS:
+                require(matcher in (None, wanted) and exact_detail(wanted, message, result, individual=individual),
+                        'Для этого формата нет точного доказательства. Сверь отчёт индивидуально')
+                matcher = wanted
+            elif not matcher and individual and re.match(r'expect\([^\n]*?\)\.' + re.escape(wanted) + r'\(', message):
                 matcher = wanted
         require(matcher and result.get('pass') is False, 'Не подтверждено падение ожидания Jest')
         if strict:
@@ -152,6 +268,8 @@ def inspect(args):
                               if a['fullName'] in matches})
         if red:
             matchers = matches
+            if getattr(args, "on_failure", None):
+                args.on_failure(path.parent, targets, data)
     require(started[0] < started[1] < started[2], 'Запуски устарели или перепутаны')
     require(not strict or positions[0] == positions[1] == positions[2], 'Тест сменил позицию')
     require(report_hashes == [digest(p) for p in reports], "Mutation report changed during validation")

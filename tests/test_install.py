@@ -86,6 +86,15 @@ class InstallTests(unittest.TestCase):
             self.cli("--apply")
         self.assertEqual(profile.read_bytes(), b"custom")
 
+    def test_missing_property_checker_does_not_replace_an_installed_version(self):
+        self.legacy()
+        before = installer.files(self.target)
+        helper = self.src / "test-review/scripts/property_review.py"
+        helper.rename(self.src.parent / "missing-check.py")
+        with self.assertRaises(ValueError):
+            self.cli("--apply")
+        self.assertEqual(installer.files(self.target), before)
+
     def test_incomplete_kit_cannot_replace_old_files(self):
         self.legacy()
         before = installer.files(self.target)

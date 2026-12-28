@@ -546,7 +546,8 @@ def hook_outputs(directory):
     return result
 
 
-def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, journal_lines=None, body=None):
+def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, journal_lines=None, body=None,
+             on_failure=None):
     """Recheck journal bindings and raw evidence without invoking Jest or writing to T."""
     task = Path(state["task"])
     reports = state["reports"]
@@ -586,11 +587,11 @@ def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, jou
     trace = proof_chain(log)
     for entry in result["evidence"]:
         directory = folder(task, "mutation-backup", entry["id"])
-        check_chain(trace, load(directory / "meta.json"), entry, load(directory / "targets.json"))
+        meta, selected = load(directory / "meta.json"), load(directory / "targets.json")
+        check_chain(trace, meta, entry, selected)
         receipt = load(directory / "proof.json")
         require(key(receipt) == entry["checksum"], "Altered mutation receipt")
-        require(key(load(directory / "meta.json")) == receipt["meta"]
-                and key(load(directory / "targets.json")) == receipt["targets"], "Altered mutation metadata")
+        require(key(meta) == receipt["meta"] and key(selected) == receipt["targets"], "Altered mutation metadata")
         facts = receipt["proof"]
         if "isolated" in facts:
             require(hook_outputs(directory).keys() == {name for name in facts["isolated"] if name.startswith("hook-")},
@@ -604,7 +605,10 @@ def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, jou
                     require(digest_file(file(directory / name)) == facts["circus27"][name],
                             "Changed Jest 27 evidence")
         for phase, digest in zip(("before", "during", "after"), facts["reports"]):
-            require(sha(file(directory / (phase + ".json")).read_bytes()) == digest, "Changed Jest evidence")
+            raw = file(directory / (phase + ".json")).read_bytes()
+            require(sha(raw) == digest, "Changed Jest evidence")
+            if phase == "during" and on_failure and any("contract" in t for t in selected):
+                on_failure(directory, selected, json.loads(raw, object_pairs_hook=unique))
         for name, field in (("source.orig", "original_sha256"), ("source.mutant", "mutant_sha256")):
             require(sha(file(directory / name).read_bytes()) == facts[field], "Changed mutation source")
     return result

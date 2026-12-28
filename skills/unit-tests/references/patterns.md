@@ -40,15 +40,24 @@ it.each([
 | дробное число | `toBeCloseTo(x, digits)` |
 | длина | `toHaveLength` |
 | исключение | `toThrow(Класс)`, `toThrow('часть сообщения')`, `toThrow(/regex/)` |
-| вызов мока | `toHaveBeenCalledWith`, `toHaveBeenCalledTimes`, `toHaveBeenLastCalledWith`, `toHaveBeenNthCalledWith`; в негативе `not.toHaveBeenCalled()` |
+| вызов мока | `toHaveBeenCalledWith`, `toHaveBeenCalledTimes`, `toHaveBeenLastCalledWith`, `toHaveBeenNthCalledWith`. Для отсутствия вызова подходит `not.toHaveBeenCalled()`. Для цели мутации без вызовов бери `toHaveBeenCalledTimes(0)` |
 
-Исключение - по классу и по сообщению или коду, двумя проверками или асимметричным матчером:
+Когда важны несколько признаков одной ошибки, вызови функцию один раз. Оба ожидания обязательны и при неожиданном успехе.
 
 ```ts
-expect(() => parseAmount('')).toThrow(ValidationError);
-expect(() => parseAmount('')).toThrow('Сумма не указана');
-expect(() => parseAmount('')).toThrow(expect.objectContaining({ code: 'EMPTY_AMOUNT' }));
+let failure: unknown;
+try {
+  parseAmount('');
+} catch (error) {
+  failure = error;
+}
+expect(failure).toBeInstanceOf(ValidationError);
+expect(failure).toMatchObject({ code: 'EMPTY_AMOUNT' });
 ```
+
+Текст проверяй только при договорённости о сообщении. Для обещания «та же ошибка» сравни объект по ссылке. Подклассы совместимы с `toBeInstanceOf`. Точный конструктор требуй лишь при явном запрете подкласса.
+
+Для внешнего вызова с обязательным порядком и количеством сверь число и аргументы по номеру. В Jest 27 строгое сравнение массива `mock.calls` может упасть на корректных аргументах с другим прототипом. Допустима локальная история вызовов с независимым снимком нужных полей на момент вызова. Сохраняй ссылки, если требование именно о тождестве. Не подменяй сравнение сериализацией.
 
 Единственной проверкой не годятся `toBeTruthy`, `toBeDefined`, `not.toBeNull`, `expect.anything()`: они пропускают почти любой неверный результат.
 
@@ -62,8 +71,14 @@ it('возвращает профиль', async () => {
 it('отклоняет неизвестный id', async () => {
   const result = loadProfile('404');
 
-  await expect(result).rejects.toThrow(NotFoundError);
-  await expect(result).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  let failure: unknown;
+  try {
+    await result;
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(NotFoundError);
+  expect(failure).toMatchObject({ code: 'NOT_FOUND' });
 });
 ```
 

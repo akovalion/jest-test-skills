@@ -514,6 +514,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
     reports = {k: v["digest"] for k, v in state["reports"].items()}
     mutations = evidence_error = runs = None
     diagnostic, counts, view = {}, {}, {}
+    observations, property_checks = {}, None
     if role == "tests":
         for key in ("plan", "begin"):
             fixed["/T/" + Path(state["reports"][key]["path"]).name] = reports[key]
@@ -521,7 +522,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
         progress = dict(stage="mutations")
         try:
             # Final handoff just revalidated the same proof, including the semantic assessment.
-            if ("verify" in state["current"] and state["reports"]["verify"]["result"] == "final"
+            if (not force and "verify" in state["current"] and state["reports"]["verify"]["result"] == "final"
                     and old and old.get("mutations")):
                 mutations = old["mutations"]
                 runs = old["runs"]
@@ -530,7 +531,12 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
             else:
                 runner = handoff.helper("qa-apply/scripts/mutation_runner.py")
                 bindings = {}
-                mutations = runner.verified_targets(state, files=files, bindings=bindings)
+                reviewer = handoff.helper("test-review/scripts/property_review.py")
+
+                def collect(directory, selected, report):
+                    reviewer.capture(observations, directory, selected, report)
+
+                mutations = runner.verified_targets(state, files=files, bindings=bindings, on_failure=collect)
                 delivery = state["reports"]["apply"]
                 body = bindings["apply_body"]
                 view["package"] = handoff.helper("qa-explore/scripts/delivery.py").check(
@@ -556,6 +562,8 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
                             runs[name] = checksum
                 progress["stage"] = "binding"
                 check_submission(state, bindings, mutations, runs, runner)
+                if mutations.get("properties"):
+                    property_checks = reviewer.prepare(state, bindings["review_rows"], observations, runner, files)
                 if runs and any(line.startswith("qa-list-proof:") for line in body.splitlines()):
                     current_proof = gate._restored_lists(state, pair, {}, dict(
                         bindings, io=runner.io, inputs=inputs_for(task)))
@@ -591,6 +599,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
     # Reopening an unchanged, verified review only shows its existing conclusion.
     # A Verify recall removes that role from current. A new review requires a new key.
     if (not force and old and role in state["current"]
+            and old.get("kit") == handoff.KIT_VERSION and old.get("schema") == handoff.RECEIPT_VERSION
             and (old.get("result") in ("changes", "limited")
                  or (verified and data.get("plan_valid", True) and old.get("result") == "ok"))
             and str(history[-1][1]) == state["reports"][role]["path"]
@@ -649,6 +658,8 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
     stamp = [state["next"][role], base, local, reports, pending, mode, state["questions"]]
     stamp.extend((journals, verified, reason, evidence_mode, mutations, evidence_error, runs))
     stamp.extend((prior_hash, data.get("baseline"), focus, diagnostic, reasons, full_changes))
+    if property_checks is not None and verified:
+        stamp.append(digest(property_checks))
     key = digest(stamp)
     info = dict(key=key, mode=mode, reason=reason, route=route, evidence_ok=verified, role=role, evidence_mode=evidence_mode,
                 axes=AXES[role], pending=pending, categories=groups(old or {"open": pending}),
@@ -660,6 +671,8 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
         info["plan_check"] = lint
     else:
         info.update(mutations=mutations, evidence_error=evidence_error, suite_counts=counts, observations=view)
+        if property_checks is not None and verified:
+            info["property_checks"] = property_checks
     return info, data
 
 
@@ -700,16 +713,10 @@ def submit_locked(root, change, force, key, started, expect, io, wait=None):
                 "Resolve package discrepancies before approval")
         properties = (data.get("mutations") or {}).get("properties", {})
         if properties:
-            rows = [line.split(" | ", 2) for line in lines if line.startswith("property checked | ")]
-            checked = []
-            for row in rows:
-                require(len(row) == 3 and len(row[2].strip()) >= 8, "Explain the observed effect")
-                labels = [k.strip() for k in row[1].split(",")]
-                require(all(k in properties for k in labels) and len({properties[k] for k in labels}) == 1,
-                        "Check distinct properties independently")
-                checked.extend(labels)
-            require(sorted(checked) == sorted(properties),
-                    "Independently compare each property. Use property checked | ID | observed effect")
+            require(info.get("property_checks"), "Сверь первичные факты через --full")
+            reviewer = handoff.helper("test-review/scripts/property_review.py")
+            reviewer.validate(lines, info["property_checks"], properties, root, data["files"],
+                              handoff.helper("qa-apply/scripts/mutation_runner.py"))
     if info["role"] == "plan" and lines[0] == "ok":
         data.pop("coverage_pending", None)
         require(info["plan_check"]["status"] == "ok",
@@ -789,6 +796,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--submit")
     mode.add_argument("--history", action="store_true")
+    mode.add_argument("--cases", nargs=3, metavar=("KEY", "OFFSET", "COUNT"),
+                      help="Read part of a truncated property view for the same key")
     args = parser.parse_args()
     require(args.wait is None or args.submit, "--wait применяется только при сдаче --submit")
     root = Path.cwd().resolve()
@@ -812,8 +821,12 @@ def main():
         return submit(root, args.change, args.full, args.submit, args.started, args.expect, wait=args.wait)
     context = {}
     info, _ = prepare(root, args.change, args.full, args.expect, context=context)
+    if args.cases:
+        return handoff.helper("test-review/scripts/property_review.py").page(info, *args.cases)
     context["preflight"] = handoff.preflight(root, args.workspace)
-    return dict(info, handoff=context, started=started)
+    # The client may truncate the tail. Preserve the key, time and routing before the cases.
+    header = {k: info[k] for k in ("key", "draft", "role", "mode", "route") if k in info}
+    return dict(dict(header, started=started, handoff=context), **info)
 
 
 if __name__ == "__main__":

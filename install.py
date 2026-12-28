@@ -37,7 +37,7 @@ SCRIPTS = {
     "qa-explore": "handoff plan_check plan_lint preflight questions workflow layout summary delivery",
     "unit-tests": "mutation_check spec_coverage coverage_gate verify_evidence",
     "qa-apply": "mutation_runner mutation_io circus27",
-    "test-review": "review_scope",
+    "test-review": "review_scope property_review",
 }
 
 
