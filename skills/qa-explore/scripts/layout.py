@@ -160,22 +160,32 @@ def check(root, folder, design, runner, issues, warnings, *, applied=False):
                 check_manually=bool(moves), retire=layout.get("retire", []))
 
 
-def progress(folder, runner, *, detail=False, reviewed=None, version=None):
-    rows = runner.task_map(folder / "tasks.md")
+def progress(folder, runner, *, detail=False, reviewed=None, version=None, rows=None):
+    if rows is None:
+        rows = runner.task_map(folder / "tasks.md")
     groups, tasks = {}, {}
     reviewed = set(reviewed or ())
+    cases = 0
     for label, row in rows.items():
         key = (row["ancestors"][0], row["level"], row["file"])
         item = groups.setdefault(key, dict(capability=key[0], level=key[1], file=key[2],
-                                           total=0, marked=0, next=None))
+                                           total=0, marked=0, cases=0, deferred=0, next=None))
+        count = len(row.get("contract", {}).get("variants", [row["title"]]))
+        cases += count
         item["total"] += 1
+        item["cases"] += count
+        item["deferred"] += int(bool(row.get("deferred")))
         item["marked"] += int(row["done"])
         if detail:
             tasks[label] = dict(level=key[1], file=key[2], marked=row["done"],
+                                cases=count, limitation=row.get("deferred"),
                                 reviewed_state=version if label in reviewed and row["done"] else None,
+                                source=row.get("contract", {}).get("source"),
                                 next="verify-current" if label in reviewed and row["done"] else
-                                     "check-evidence" if row["done"] else "resolve-open-task")
-        if not row["done"] and item["next"] is None:
+                                     "check-evidence" if row["done"] else
+                                     "review-limitation" if row.get("deferred") else "resolve-open-task")
+        if not row["done"] and not row.get("deferred") and item["next"] is None:
             item["next"] = label
-    return dict(total=len(rows), marked=sum(row["done"] for row in rows.values()),
+    return dict(total=len(rows), marked=sum(row["done"] for row in rows.values()), cases=cases,
+                deferred=sum("deferred" in row for row in rows.values()),
                 groups=list(groups.values()), **({"tasks": tasks} if detail else {}))

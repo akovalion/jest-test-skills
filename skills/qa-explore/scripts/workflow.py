@@ -293,6 +293,10 @@ def deliver(state, key, clock, *, show_ref=None):
         checked = runner.verified_targets(candidate, files=files, bindings=bindings)
         require(bindings.pop("apply_body") == body, "Draft changed during the Apply check")
         scope = handoff.helper("test-review/scripts/review_scope.py")
+        view = dict(package=handoff.helper("qa-explore/scripts/delivery.py").check(
+            current, body, files, runner, complete=verdict == "done"))
+        if view["package"]["status"] != "unknown":
+            bindings["package"] = view["package"]
         parts = {}
         if bindings["manual"] and not bindings["runtime"]:
             try:
@@ -303,6 +307,7 @@ def deliver(state, key, clock, *, show_ref=None):
         if scope.declares_runs(verdict, body):
             paths = scope.run_paths(body)
             runs = scope.checked_runs(task, paths, facts=facts, planned=bindings["planned"],
+                                      report_data=(current, files, view),
                                       complete=(current, files, bindings["expected_cases"]) if verdict == "done" else None)
             if bindings["manual"] and io.local(task / "list-proofs").is_dir():
                 gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
@@ -333,7 +338,8 @@ def deliver(state, key, clock, *, show_ref=None):
                 old = saved.get("mutations") or {}
                 same = (old.get("proof") == checked["proof"] or
                         "evidence_id" in old and old["evidence_id"] == checked.get("evidence_id"))
-                updated = completing or not same or (runs and changed_reports(
+                prior_package = (saved.get("observations") or {}).get("package") or {"status":"unknown"}
+                updated = completing or prior_package["status"] != view["package"]["status"] or not same or (runs and changed_reports(
                     scope, saved, paths, runs, facts, Path(current["reports"]["apply"]["path"])))
             else:
                 prior = io.file(Path(current["reports"]["apply"]["path"])).read_text(encoding="utf-8")
@@ -358,7 +364,7 @@ def deliver(state, key, clock, *, show_ref=None):
                 and after["reports"]["apply"]["result"] == verdict, "Recheck the current delivery")
         return dict(report=str(path), result=verdict, review_mode=after["review_mode"],
                     current=after["current"], route=after["route"], mutations=checked,
-                    layout_warnings=placement_warnings if verdict == "done" else [])
+                    observations=view, layout_warnings=placement_warnings if verdict == "done" else [])
 
 
 def number(value):
@@ -411,7 +417,7 @@ def individual(task, errors, summary=None):
             f"сумма в секундах {fmt(sum(timings) if timings else None)}."]
 
 
-def runs(task, errors, summary=None):
+def runs(task, errors, summary=None, *, plan_id=None):
     # Counts of launches, measurements, and cached groups are distinct from accepted targets.
     lines = ["## Мутации и Jest", ""]
     probes = list(records(task, "mutation-probes", "*.json", errors))
@@ -431,6 +437,7 @@ def runs(task, errors, summary=None):
                     if isinstance(reason, str) and reason.isprintable():
                         lines.append(f"  - {level}. " + reason[:180])
     seen = set()
+    failures, stale, interrupted_launches = {}, 0, 0
     times, launches, saved, configs, stopped, cached = [], [], [], [], 0, 0
     phases = {name: [] for name in ("before", "during", "after", "input_checks")}
     overhead = {name: [] for name in ("runtime_files", "dependencies", "configuration")}
@@ -443,6 +450,18 @@ def runs(task, errors, summary=None):
                 continue
             seen.add(row["id"])
             stopped += name == "stopped"
+            if name == "stopped":
+                kind = row.get("category")
+                if kind not in ("restoration", "timeout", "interrupted", "input-change", "survived",
+                                "configuration", "verification"):
+                    kind = "unknown"
+                failures[kind] = failures.get(kind, 0) + 1
+                position = row.get("position")
+                if type(row.get("launches")) is int and row["launches"] >= 0:
+                    interrupted_launches += row["launches"]
+                if isinstance(position, dict):
+                    lines.append(f"- Остановка {kind}. {str(position)[:180]}. "
+                                 f"Возврат {row.get('restoration')}. Далее {row.get('next')}.")
             if number(row.get("elapsed")):
                 times.append(row["elapsed"])
             if type(row.get("launches")) is int and row["launches"] >= 0:
@@ -501,6 +520,9 @@ def runs(task, errors, summary=None):
                     measured_suites.add(identity)
         except (OSError, ValueError):
             errors.append("suite-runs")
+        if plan_id and data.get("plan_id") and data["plan_id"] != plan_id:
+            stale += 1
+            lines.append("- Метка времени от другого плана. Сверить основной JSON и measurements отдельно.")
         suites.append((path, data))
     configs.extend(row["config_launches"] for _, row in suites if type(row.get("config_launches")) is int)
     lines.append(f"- Вызовов конфигурации с измерениями {sum(configs) if configs else 'нет данных'}. "
@@ -521,7 +543,8 @@ def runs(task, errors, summary=None):
     if samples:
         lines.append(f"- Замеры окружения при подготовке пакетов {len(samples)}, секунд {fmt(sum(samples))}.")
     if summary is not None:
-        summary.update(batches=total, stopped=stopped, cached_groups=cached,
+        summary.update(batches=total, stopped=stopped, cached_groups=cached, stopped_by_reason=failures,
+                       stopped_launches=interrupted_launches, old_timing_records=stale,
                        measured_groups=attempted, reuse_reasons=reasons, timing_seconds=totals,
                        batch_launches=sum(launches) if launches else None,
                        batch_seconds=sum(times) if times else None, distinct_batch_edits=len(edits) or None,
@@ -605,6 +628,9 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
                 events.append(report.event("explore", None, explore))
             stage_row(f"| - | {row['stage']} | проверка плана | - | ", row)
             events.append(report.event(row["stage"], None, row))
+        elif row.get("stage") == "apply-segment" and path.name == "segment-" + review.digest(row) + ".json":
+            stage_row("| - | apply | до паузы | - | ", row)
+            events.append(report.event("apply-segment", None, row))
     reasons, repeated, missed = [], 0, 0
     run_sets, coverage_runs = set(), set()
     plan_after_start = 0
@@ -685,21 +711,32 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
                    current=report.current(state, active_proofs, io, rechecked, active_mutation),
                    repeat=repeated, missed=missed, reviewed_sets=len(run_sets),
                    coverage_reports=len(coverage_runs), unreadable=len(errors))
+    delivery = handoff.helper("qa-explore/scripts/delivery.py")
+    view = (active_proofs.get("tests") or {}).get("observations", {}) if rechecked is True else {}
+    summary["observations"] = delivery.compact(view)
     if portable:
-        runs(task, errors, summary)
+        runs(task, errors, summary, plan_id=state.get("plan_id"))
         summary["storage"] = report.storage(task)
         summary["unreadable"] = len(errors)
         return summary
     lines[row_index:] = [line for e, line in sorted(zip(events, lines[row_index:]),
                         key=lambda pair: (pair[0]["start"] is None, pair[0]["start"]))]
-    lines[2:2] = report.readable(summary, state)
+    lines[2:2] = report.readable(summary, state) + delivery.render(view)
+    for gap in summary["time"]["gaps"]:
+        def boundary(e):
+            return e["stage"] + (" #" + str(e["number"]) if e["number"] else "") if e else "?"
+        lines.append(f"- Вне интервалов. {boundary(gap['left'])} → {boundary(gap['right'])}, {gap['seconds']} с.")
     known = [n for n in reviews if number(n)]
     measured = [(wait, work) for _, wait, work in intervals if work is not None]
+    separate = bool(measured) and not summary["time"]["overlaps"]
+    if summary["time"]["overlaps"]:
+        lines += ["Интервалы пересекаются. Суммы работы и ожидания неизвестны, "
+                  "общая длительность учитывает пересечение один раз."]
     lines += ["", f"Ревью с таймером {len(known)} из {len(reviews)}. "
-              f"Сумма в секундах {fmt(sum(known) if known else None)}.",
+              f"Сумма в секундах {fmt(sum(known) if known and not summary['time']['overlaps'] else None)}.",
               f"Ожидание ответа измерено на {len(measured)} из {len(intervals)} этапов. "
-              f"За эти этапы ожидание в секундах {fmt(sum(w for w, _ in measured) if measured else None)}, "
-              f"работа {fmt(sum(t for _, t in measured) if measured else None)}.",
+              f"За эти этапы ожидание в секундах {fmt(sum(w for w, _ in measured) if separate else None)}, "
+              f"работа {fmt(sum(t for _, t in measured) if separate else None)}.",
               f"Проверок плана после первого начала Apply {plan_after_start}. "
               f"По доступным квитанциям повторных замечаний {repeated}, пропущенных ранее {missed}.",
               "Работа равна общему времени за вычетом ожидания ответа пользователя. "
@@ -722,7 +759,16 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
                 ids = groups.get(key, [])
                 lines.append(f"- {label} {len(ids)}" + (". " + ", ".join(ids) + ". " + recipients[key] if ids else ""))
             lines.append("")
-    lines += runs(task, errors)
+    lines += runs(task, errors, plan_id=state.get("plan_id"))
+    space = report.storage(task)
+    lines += ["", "## Локальные файлы", "",
+              f"Файлов {space['files']}, содержимое {space['bytes']} байт, "
+              f"на диске {fmt(space['allocated_bytes'])} байт. Пропущено {space['skipped']}.",
+              f"В tmp {space['section_bytes']['tmp']} байт, в mutation-backup "
+              f"{space['section_bytes']['backups']} байт.",
+              "Оставь журнал, отчёты, использованные пакеты и резервные копии для ревью и восстановления. "
+              "После завершения отдельно рассмотри временные копии с зависимостями, "
+              "если на них нет ссылок и они больше не нужны. Ничего не удалено."]
     if run_sets:
         lines += [f"- Различных комплектов отчётов на ревью {len(run_sets)}. В каждом два списка и два отчёта Jest.",
                   f"- Различных отчётов замера покрытия {len(coverage_runs)}. Число запусков npm по ним не определить."]
@@ -746,6 +792,30 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
     return dict(status, created=True)
 
 
+def pause(root, change, clock):
+    """Record a measured interval only. No approval or work is implied by a checkpoint."""
+    with io.locked(root):
+        state = handoff.inspect(root, change)
+        require("begin" in state["current"] and "apply" not in state["current"],
+                "Pause requires an active, undelivered Apply")
+        start = state["reports"]["begin"]
+        require(start.get("verified_start") and clock["started"] is not None,
+                "Use the measured start of this Apply segment")
+        data = delivery_clock(clock, start)
+        require(data.get("seconds") is not None and not data.get("overlap"), "Invalid segment boundaries")
+        folder = io.local(Path(state["task"]) / "stage-times")
+        folder.mkdir(exist_ok=True, mode=0o700)
+        review = handoff.helper("test-review/scripts/review_scope.py")
+        for path in folder.glob("segment-*.json"):
+            old = io.load(path)
+            if old.get("begin") == start["digest"] and old.get("ended", 0) > data["started"]:
+                require(old.get("started") == data["started"], "Apply intervals overlap")
+                return dict(existing=True, seconds=old["seconds"])
+        data.update(begin=start["digest"], stage="apply-segment")
+        io.put(folder / ("segment-" + review.digest(data) + ".json"), data)
+        return dict(seconds=data["seconds"], route=state["route"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--change")
@@ -767,10 +837,14 @@ def main():
     mode.add_argument("--begin", metavar="BEGIN_FILENAME", help="Record a confirmed start and its snapshot")
     mode.add_argument("--verify", metavar="VERIFY_FILENAME", help="Publish Verify and save its audit")
     mode.add_argument("--deliver", metavar="KEY")
+    mode.add_argument("--pause", action="store_true", help="Save current measured Apply interval before a pause")
+    mode.add_argument("--package-check", metavar="tmp/NAME", help="Compare the unpacked local delivery inside T")
+    parser.add_argument("--copy", action="store_true", help="Label the checked source as a filesystem copy")
     mode.add_argument("--audit", action="store_true", help="print Markdown without writing")
     mode.add_argument("--save-audit", metavar="VERIFY_FILENAME")
     mode.add_argument("--summary", action="store_true", help="Only local counters, no raw evidence or paths")
     args = parser.parse_args()
+    require(not args.copy or args.package_check, "--copy requires --package-check")
     require(not args.probe or args.begin, "--probe requires --begin")
     require(args.show_ref is None or args.deliver, "--show-ref requires --deliver")
     clock = dict(timing(args.started, args.wait), kit=handoff.KIT_VERSION, schema=handoff.RECEIPT_VERSION)
@@ -779,7 +853,7 @@ def main():
                 and 0 < args.explore_started <= args.started and (args.explore_ended is None
                 or args.explore_started <= args.explore_ended <= args.started), "Invalid Explore interval")
         clock.update(explore_started=args.explore_started, explore_ended=args.explore_ended)
-    if args.deliver:
+    if args.deliver or args.pause:
         clock["resumed"] = args.resumed
     elif args.resumed or args.phases is not None:
         raise ValueError("Apply timing requires --deliver")
@@ -799,6 +873,19 @@ def main():
     if args.begin or args.verify:
         result = publish(root, args.change, "begin" if args.begin else "verify", args.begin or args.verify, clock, paths,
                          probe=args.probe)
+    elif args.package_check:
+        files = {}
+        state = handoff.inspect(root, args.change, capture_files=files)
+        require("begin" in state.get("current", ()), "Check a confirmed active Apply first")
+        ref = dict(kind="copy" if args.copy else "package", root=args.package_check)
+        body = "qa-package: " + json.dumps(ref, ensure_ascii=False)
+        result = handoff.helper("qa-explore/scripts/delivery.py").package(
+            state, body, files, handoff.helper("qa-apply/scripts/mutation_runner.py"))
+        result["reference"] = body
+        print(json.dumps(result, ensure_ascii=False))
+        return int(result["status"] == "mismatch")
+    elif args.pause:
+        result = pause(root, args.change, clock)
     elif args.deliver:
         result = deliver(dict(module=str(root), change=args.change), args.deliver, clock, show_ref=args.show_ref)
     elif args.plan:

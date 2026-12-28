@@ -37,6 +37,11 @@ class BatchMode(unittest.TestCase):
         begin.write_text("started\nFixture only\n")
         self.state = dict(module=str(self.root), task=str(self.task), change="check", plan_id="v1",
                           state_id="s1", files_id="f1", reports={"begin": {"path": str(begin)}})
+        # The full-suite guard inspects the active plan before loading any project config.
+        plan = self.home / "plan"
+        plan.mkdir()
+        (plan / "tasks.md").write_text("## unit: add\n- [ ] 1 «to» / «one» - `add.test.js`\n")
+        self.state["directory"] = str(plan)
         self.jest = self.root / "node_modules/jest"
         (self.jest / "bin").mkdir(parents=True)
         (self.jest / "bin/jest.js").touch()

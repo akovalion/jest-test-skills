@@ -59,7 +59,7 @@ def task_outline(path):
                             r"«[^»]+» / «[^»]+» (?:-|в) `[^`]+`", line)
         if identity:
             links = re.findall(r"\b(?:OLD|OQ)-\d+\b|`[^`]+`", line[identity.end():])
-            rows.append([identity[0], links])
+            rows.append([identity[0], links, line.partition("qa-target:")[2]])
         else:
             rows.append(line)
     return digest(rows)
@@ -162,7 +162,8 @@ def submission(state, mutations, runs, bindings, parts):
     """Anchor the original observations in the author's immutable numbered Apply."""
     return dict(schema=handoff.RECEIPT_VERSION, begin=state["reports"]["begin"]["digest"],
                 state=state["state_id"], mutations=digest(mutations), runs=digest(runs),
-                runtime=bindings["runtime"], parts=parts)
+                runtime=bindings["runtime"], parts=parts,
+                **({"package":digest(bindings["package"])} if "package" in bindings else {}))
 
 
 def check_submission(state, bindings, mutations, runs, runner, *, final=False):
@@ -188,7 +189,7 @@ def check_submission(state, bindings, mutations, runs, runner, *, final=False):
             "Evidence changed since Apply. Check the original reports and mutation phases.")
 
 
-def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=None, complete=None):
+def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=None, complete=None, report_data=None):
     """Reconcile the reports by level on the same reads used for the receipt."""
     levels = ("integration", "unit")
     names = [paths["unit"], paths["integration"], *paths["lists"]]
@@ -214,8 +215,8 @@ def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=N
     gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
     reduced, observed, actual_cases = set(), {}, {}
     code_time = 0
-    if complete:
-        state, inventory, expected_cases = complete
+    if complete or report_data:
+        state, inventory, expected_cases = complete or report_data
         root = Path(state["module"])
         code_time = max(((root / name).lstat().st_mtime_ns for name in inventory
                          if not name.startswith("openspec/")), default=0)
@@ -224,7 +225,7 @@ def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=N
         # Compare every case and the source timestamps on the same JSON reads.
         try:
             checked = gate.check_run(data, None, code_time, (task / name).stat().st_mtime_ns, reduced=name in reduced)
-            if complete and name in (paths["unit"], paths["integration"]):
+            if (complete or report_data) and name in (paths["unit"], paths["integration"]):
                 for suite in data["testResults"]:
                     for case in suite["assertionResults"]:
                         key = suite["name"], tuple(case["ancestorTitles"]), case["title"]
@@ -246,7 +247,7 @@ def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=N
         raw = path.read_bytes()
         hashes[name] = hashlib.sha256(raw).hexdigest()
         data = json.loads(raw, object_pairs_hook=unique_fields)
-        if complete and name in coverage_names:
+        if (complete or report_data) and name in coverage_names:
             observed[name] = (data, hashes[name])
         if facts is not None:
             # Only for duplicate detection. Final approval still requires exact original bytes.
@@ -269,7 +270,7 @@ def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=N
                 batches[reports[name]] = set(files)
                 if name in bound.values():
                     stamps[name] = data
-                elif not complete or reports[name] in levels:
+                elif not (complete or report_data) or reports[name] in levels:
                     cases[reports[name]] = compare_cases(name, data)
             elif name in bound:
                 report = bound[name]
@@ -288,18 +289,40 @@ def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=N
                 "Expected one exact planned Jest fullName with the correct ancestors and file")
     if progress is not None:
         progress["stage"] = "coverage"
-    for scope in (() if complete else scopes):
+    for scope in (() if complete or report_data else scopes):
         expected = {**cases["integration"], **cases["unit"]} if scope == "combined" else cases[scope]
         require(cases["coverage-" + scope] == expected,
                 "Coverage suites differ from qa-runs: check files and fullName for " + scope)
-    if complete:
+    if complete or report_data:
+        details = {}
         try:
             result = gate.evaluate(dict(state, coverage_dir=folder), inventory, code_time,
-                                   {level:cases[level] for level in levels}, observations=observed)
-            require(result["status"] == "ok", "Coverage goals or thresholds not met for done")
+                                   {level:cases[level] for level in levels}, observations=observed,
+                                   details=details, measure_only=not complete)
+            require(not complete or result["status"] == "ok", "Coverage goals or thresholds not met for done")
             require(result["artifacts"].keys() == observed.keys(), "Unexpected coverage scope in qa-runs")
         except (KeyError, AttributeError, IndexError, TypeError) as error:
-            raise ValueError("Incomplete coverage inputs for done") from error
+            raise ValueError("Incomplete coverage inputs in qa-runs") from error
+    if report_data:
+        state, inventory, view = report_data
+        folder_path = Path(state["directory"])
+        runner = handoff.helper("qa-apply/scripts/mutation_runner.py")
+        tasks = runner.targets(runner.task_map(folder_path / "tasks.md"))
+        view["scenarios"] = len({v.get("parent", k) for k,v in tasks.items()})
+        view["cases"] = len(tasks)
+        view["deferred"] = sum(bool(v.get("deferred")) for v in tasks.values())
+        expected_rows = {(str(Path(state["module"]) / row["file"]), tuple(row["ancestors"]), row["title"]):k
+                         for k,row in tasks.items()}
+        view["unmatched"] = sorted(
+            label for case, label in expected_rows.items() if actual_cases.get(case) != 1
+            or case[0] not in batches["integration" if tasks[label]["level"] == "int" else "unit"])
+        if any("contract" in row for row in tasks.values()):
+            pairs = {item[1] for item in expected_rows}
+            require(all(actual_cases[key] == 1 and key in expected_rows for key in actual_cases if key[1] in pairs),
+                    "Unexpected or duplicate parameterized case. Compare exact titles and files.")
+            require(not any(tasks[k]["done"] for k in view["unmatched"]),
+                    "A checked scenario is missing a required variant")
+        view["coverage"] = {scope: details[scope]["measurements"] for scope in scopes}
     if counts is not None:
         counts.update({k: sum(map(len, cases[k].values())) for k in levels})
     return hashes
@@ -349,6 +372,8 @@ def scope(force, old, data, changed, dependencies, later, added=(), *, reasons=N
     if not old:
         why.append("Нет предыдущего ревью с проверенной квитанцией")
     else:
+        if old.get("kit") != handoff.KIT_VERSION or old.get("schema") != handoff.RECEIPT_VERSION:
+            why.append("Другая или неизвестная версия комплекта. Нужно полное ревью")
         if not old.get("verified"):
             why.append("В прошлом ревью не подтверждены доказательства")
         if old.get("evidence_mode") != data["evidence_mode"]:
@@ -402,6 +427,7 @@ def baseline(history, old, prior_hash):
         if not anchor or anchor["digest"] == checksum:
             proof = receipt(path, raw.decode("utf-8").replace("\r\n", "\n"))
             if (proof and proof.get("mode") == "full" and proof.get("verified")
+                    and proof.get("kit") == handoff.KIT_VERSION and proof.get("schema") == handoff.RECEIPT_VERSION
                     and proof.get("base") == old["base"] and proof.get("files", {}).keys() == old["files"].keys()):
                 return path, checksum, proof
     return None
@@ -487,7 +513,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
     journals, verified, evidence_mode = {}, True, "plan"
     reports = {k: v["digest"] for k, v in state["reports"].items()}
     mutations = evidence_error = runs = None
-    diagnostic, counts = {}, {}
+    diagnostic, counts, view = {}, {}, {}
     if role == "tests":
         for key in ("plan", "begin"):
             fixed["/T/" + Path(state["reports"][key]["path"]).name] = reports[key]
@@ -500,17 +526,22 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
                 mutations = old["mutations"]
                 runs = old["runs"]
                 counts = old.get("suite_counts", {})
+                view = old.get("observations", {})
             else:
                 runner = handoff.helper("qa-apply/scripts/mutation_runner.py")
                 bindings = {}
                 mutations = runner.verified_targets(state, files=files, bindings=bindings)
                 delivery = state["reports"]["apply"]
                 body = bindings["apply_body"]
+                view["package"] = handoff.helper("qa-explore/scripts/delivery.py").check(
+                    state, body, files, runner, complete=delivery["result"] == "done")
+                if view["package"]["status"] != "unknown":
+                    bindings["package"] = view["package"]
                 if declares_runs(delivery["result"], body):
                     progress["stage"] = "runs"
                     paths = run_paths(body)
                     runs = checked_runs(task, paths, facts=run_facts, planned=bindings["planned"],
-                                        counts=counts, progress=progress,
+                                        counts=counts, progress=progress, report_data=(state, files, view),
                                         complete=(state, files, bindings["expected_cases"])
                                         if delivery["result"] == "done" else None)
                     for line in body.splitlines():
@@ -555,6 +586,8 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
             data["lint_digest"] = digest(lint["issues"])
     else:
         data.update(delivery=reports["apply"], mutations=mutations, evidence_error=evidence_error, runs=runs)
+        if verified and view:
+            data["observations"] = view
     # Reopening an unchanged, verified review only shows its existing conclusion.
     # A Verify recall removes that role from current. A new review requires a new key.
     if (not force and old and role in state["current"]
@@ -571,7 +604,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
                     reason="Текущая версия уже проверена. Сверь внешние факты и ограничения.",
                     categories=categories, owners=owners(role, categories), pending=pending,
                     route=route, evidence_mode=evidence_mode, diagnostic=diagnostic,
-                    evidence_ok=verified, evidence_error=evidence_error, suite_counts=counts,
+                    evidence_ok=verified, evidence_error=evidence_error, suite_counts=counts, observations=view,
                     changed_files=[], files_since_full=physical_changes(reference, files), dependencies=[],
                     reasons=["Входы и заключение прежние"], prior_reasons=old.get("reasons", [])), data
     dependencies = [k.lstrip("/") for k in different(old["fixed"], fixed)] if old and "fixed" in old else []
@@ -626,7 +659,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
     if role == "plan":
         info["plan_check"] = lint
     else:
-        info.update(mutations=mutations, evidence_error=evidence_error, suite_counts=counts)
+        info.update(mutations=mutations, evidence_error=evidence_error, suite_counts=counts, observations=view)
     return info, data
 
 
@@ -662,6 +695,21 @@ def submit_locked(root, change, force, key, started, expect, io, wait=None):
         tasks, _, fact = manual[0].partition(" | ")
         require(sorted(t.strip() for t in tasks.split(",")) == info["mutations"]["manual"]
                 and len(fact.strip()) >= 8, "Use manual checked | task IDs from mutations.manual | evidence")
+    if info["role"] == "tests" and lines[0] == "ok":
+        require(info["observations"].get("package", {}).get("status") != "mismatch",
+                "Resolve package discrepancies before approval")
+        properties = (data.get("mutations") or {}).get("properties", {})
+        if properties:
+            rows = [line.split(" | ", 2) for line in lines if line.startswith("property checked | ")]
+            checked = []
+            for row in rows:
+                require(len(row) == 3 and len(row[2].strip()) >= 8, "Explain the observed effect")
+                labels = [k.strip() for k in row[1].split(",")]
+                require(all(k in properties for k in labels) and len({properties[k] for k in labels}) == 1,
+                        "Check distinct properties independently")
+                checked.extend(labels)
+            require(sorted(checked) == sorted(properties),
+                    "Independently compare each property. Use property checked | ID | observed effect")
     if info["role"] == "plan" and lines[0] == "ok":
         data.pop("coverage_pending", None)
         require(info["plan_check"]["status"] == "ok",

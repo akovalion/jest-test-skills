@@ -134,7 +134,8 @@ class Delivery(unittest.TestCase):
         with flow.io.locked(self.root), self.assertRaisesRegex(ValueError, "active"):
             flow.publish(self.root, None, "verify", name, CLOCK)
         self.assertTrue(draft.exists())
-        output = flow.publish(self.root, None, "verify", name, CLOCK)
+        # Keep the three measured intervals consecutive. Overlaps have separate coverage.
+        output = flow.publish(self.root, None, "verify", name, dict(CLOCK, started=59, ended=88))
         self.assertTrue(output["created"])
         self.assertFalse(draft.exists())
         self.assertFalse((self.task / "stage-times").exists())

@@ -281,6 +281,8 @@ def _task_rows(tasks):
 
 
 def _match(rows, keys, retired, tests, root):
+    rows = list(rows)
+    tests = coverage.map_variants(rows, keys, tests)
     active = {key[:2] for key in keys}
     mapped = {}
     for test in tests:
@@ -466,6 +468,10 @@ def _claim(state, paths, *, inventory=None):
     mutations = runner.verified_targets(state, strict=True, files=inventory, bindings=bindings)
     require(mutations == tests.get("mutations") and mutations["mode"] == tests["evidence_mode"],
             "Evidence no longer matches the independent review")
+    package = handoff.helper("qa-explore/scripts/delivery.py").check(
+        state, bindings["apply_body"], inventory, runner, complete=True, final=True)
+    if package["status"] != "unknown":
+        bindings["package"] = package
     review.check_submission(state, bindings, mutations, tests.get("runs"), runner, final=True)
     data = verify(dict(state, reports=dict(state["reports"], verify=dict(result="final"))), paths, inventory,
                   bindings=dict(bindings, io=runner.io, inputs=inputs))

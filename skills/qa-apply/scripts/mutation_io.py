@@ -190,13 +190,17 @@ def environment():
     return {k: v for k, v in os.environ.items() if k not in skip}
 
 
-def timed_process(argv, root, log, timeout):
+def timed_process(argv, root, log, timeout, *, hook=None):
     start = time.monotonic()
     with local(log).open("xb") as output:
         child_process = None
         try:
             with critical():
-                child_process = subprocess.Popen(argv, cwd=root, env=environment(), stdin=subprocess.DEVNULL,
+                env = environment()
+                if hook is not None:
+                    require(not set(hook).intersection(env), "Clear reserved hook inputs before running")
+                    env.update(hook)
+                child_process = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
                                                  stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
             code = child_process.wait(timeout=timeout)
         except BaseException:
@@ -222,9 +226,14 @@ def backups(state, group):
     put(directory / "targets.json", group["targets"])
     # While the mutant is live, the slot holds the displaced original inode.
     # The independent source.orig never moves. After restoration the slot IS the evidence.
-    prepare_slot(path, directory / "source.mutant", after)
+    if group.get("hook"):
+        put(directory / "source.mutant", after)
+    else:
+        prepare_slot(path, directory / "source.mutant", after)
     meta = dict(module=str(root), change=state["change"], plan=state["plan_id"], id=directory.name,
                 source=group["source"], original=sha(before), mutant=sha(after), shared_slot=True)
+    if group.get("hook"):
+        meta.update(isolated=True, shared_slot=False)
     put(directory / "meta.json", meta)
     return directory, meta
 
@@ -260,6 +269,7 @@ def restore(state, meta, recovery=False):
     now = path.read_bytes()
     require(now in (original, mutant), "Unexpected edit, refusing restoration. Preserve file and inspect the diff")
     if now == mutant:
+        require(not meta.get("isolated"), "Unexpected external hook change. Preserve source.")
         slot = slot_for(task, meta)
         replace(path, mutant, original, slot)
     require(file(path).read_bytes() == original, "Restoration failed")
@@ -286,6 +296,9 @@ def mutated(state, meta):
     require(path.read_bytes() == original, "Unexpected changes before mutation")
     journal(Path(state["task"]), "АКТИВНА | " + marker(meta))
     try:
+        if meta.get("isolated"):
+            yield
+            return
         with critical():
             slot = slot_for(Path(state["task"]), meta)
             replace(path, original, mutant, slot)
@@ -379,7 +392,8 @@ def runtime(root, parts=None, timings=None):
     command = executable(root)
     here = Path(__file__).resolve()
     helpers = (here, here.with_name("mutation_runner.py"), here.parents[2]/"unit-tests/scripts/mutation_check.py",
-               here.with_name("circus27.py"), here.with_name("circus27.cjs"), here.with_name("assertions27.cjs"))
+               here.with_name("circus27.py"), here.with_name("circus27.cjs"), here.with_name("assertions27.cjs"),
+               here.with_name("hook_probe.cjs"), here.parents[2]/"unit-tests/scripts/spec_coverage.py")
     binary = digest_file(Path(command[0]))
     ready = time.monotonic()
     dependencies = dependency_hash(root)
@@ -428,7 +442,7 @@ def batch_scope(task, begin, *, journal_lines=None):
             if started == identifier:
                 require(completed is None, "Duplicate batch completion")
                 completed = digest
-    require(all(re.fullmatch(r"\d+(?:\.\d+)*", target) for target in ids), "Invalid batch targets")
+    require(all(re.fullmatch(r"\d+(?:\.\d+)*(?:@[1-9]\d*)?", target) for target in ids), "Invalid batch targets")
     return ids, started, completed
 
 
@@ -455,6 +469,81 @@ def latest_result(task, begin, *, manual=(), journal_lines=None):
 def latest_run(task, begin):
     result = latest_result(task, begin)
     return result["id"] if result else None
+
+
+def proof_chain(lines):
+    """Build the journal index once, including attempts recorded at batch start."""
+    tries, opened, closed, proofs = {}, {}, {}, {}
+    sequence, identity, completed, accepted = -1, None, False, False
+    for pos, line in enumerate(lines):
+        if line.startswith("QM-START | "):
+            fields = line.split(" | ")
+            require(len(fields) in (3, 4), "Bad QM-START")
+            sequence, identity, completed, accepted = pos, fields[2], False, False
+            scope = "QM-SCOPE | " + fields[1] + " | " + fields[3] if len(fields) == 4 else None
+        elif line.startswith("QM-TRY | "):
+            require(identity and not completed and (sequence, line) not in tries, "Duplicate or misplaced QM-TRY")
+            tries[sequence, line] = pos
+        elif line.startswith("QM-RUN | "):
+            require(identity and line.split(" | ")[1] == identity and not completed,
+                    "Unordered or duplicate QM-RUN")
+            completed = True
+        elif line.startswith("QM-ACCEPT | "):
+            require(completed and line.split(" | ")[1] == identity and not accepted,
+                    "Unordered or duplicate QM-ACCEPT")
+            previous = pos - 1
+            while previous >= 0 and not lines[previous].strip():
+                previous -= 1
+            require(scope is None or (previous >= 0 and lines[previous] == scope),
+                    "Missing or inconsistent QM-SCOPE before QM-ACCEPT")
+            accepted = True
+        elif line.startswith("АКТИВНА | M-"):
+            key = line.partition(" | ")[2]
+            require(key not in opened, "Duplicate mutation opening")
+            opened[key] = (pos, sequence)
+        elif line.startswith("СНЯТА | M-"):
+            key = line.partition(" | ")[2]
+            require(key not in closed, "Duplicate mutation close")
+            closed[key] = (pos, sequence)
+        elif line.startswith("QM-PROOF | "):
+            require(identity and not completed and line not in proofs, "Duplicate or misplaced QM-PROOF")
+            proofs[line] = (pos, sequence)
+    return opened, closed, proofs, tries
+
+
+def check_chain(chain, meta, item, targets):
+    opened, closed, proofs, tries = chain
+    key = marker(meta)
+    receipt = "QM-PROOF | " + item["id"] + " | " + item["checksum"]
+    start, group = opened.get(key, (-1, -1))
+    end, other = closed.get(key, (-1, -1))
+    proof, last = proofs.get(receipt, (-1, -1))
+    attempt = "QM-TRY | " + item["key"] + " | " + ",".join(t["task"] for t in targets)
+    require(group == other == last and 0 <= group < tries.get((group, attempt), -1) < start < end < proof,
+            "Missing or unordered QM-TRY, mutation pair or QM-PROOF for " + item["id"])
+
+
+def hook_outputs(directory):
+    """Preserve post-run fixture files too. The phase snapshots alone describe the initial state."""
+    allowed = {"meta.json", "targets.json", "source.orig", "source.mutant", "proof.json", "checkpoint.json"}
+    phases = {"hook-" + name for name in ("before", "during", "after")}
+    allowed.update(name + suffix for name in ("before", "during", "after")
+                   for suffix in (".json", ".log", ".hook.json", ".json.circus", ".json.assertions"))
+    result, todo = {}, []
+    for path in directory.iterdir():
+        if path.name in phases:
+            require(stat.S_ISDIR(path.lstat().st_mode), "Invalid hook phase directory")
+            todo.append(path)
+        else:
+            require(path.name in allowed and stat.S_ISREG(path.lstat().st_mode),
+                    "Unexpected file outside isolated hook phase: " + path.name)
+    while todo:
+        for path in todo.pop().iterdir():
+            if stat.S_ISDIR(path.lstat().st_mode):
+                todo.append(path)
+            else:
+                result[path.relative_to(directory).as_posix()] = digest_file(file(path))
+    return result
 
 
 def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, journal_lines=None, body=None):
@@ -487,20 +576,27 @@ def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, jou
     tasks = file(Path(state["directory"]) / "tasks.md").read_text(encoding="utf-8").splitlines()
     for label, index in result["lines"].items():
         require(0 <= index < len(tasks) and re.match(r"^\s*[-+*]\s+\[[xX]\]\s+" +
-                re.escape(label) + r"[.)]?\s", tasks[index]), "Unverified checkbox: " + label)
+                re.escape(label.partition("@")[0]) + r"[.)]?\s", tasks[index]), "Unverified checkbox: " + label)
     require("QM-ACCEPT | " + latest + " | " + key([result, notes]) in log, "Unconfirmed assessment")
     if assess is not None:
         # The strict semantic check also reads the original reports and stored metadata.
         require(set(assess(run, result, measured)["tasks"]) == set(result["lines"]), "Accepted tasks differ")
         return result
     require(key(load(run / "plan.json")) == result["plan"], "Batch plan changed")
+    trace = proof_chain(log)
     for entry in result["evidence"]:
         directory = folder(task, "mutation-backup", entry["id"])
+        check_chain(trace, load(directory / "meta.json"), entry, load(directory / "targets.json"))
         receipt = load(directory / "proof.json")
         require(key(receipt) == entry["checksum"], "Altered mutation receipt")
         require(key(load(directory / "meta.json")) == receipt["meta"]
                 and key(load(directory / "targets.json")) == receipt["targets"], "Altered mutation metadata")
         facts = receipt["proof"]
+        if "isolated" in facts:
+            require(hook_outputs(directory).keys() == {name for name in facts["isolated"] if name.startswith("hook-")},
+                    "Hook fixture files changed")
+            for name, checksum in facts["isolated"].items():
+                require(digest_file(child(directory, name)) == checksum, "Isolated hook inputs changed")
         if "circus27" in facts:
             for phase in ("before", "during", "after"):
                 for suffix in (".circus", ".assertions"):

@@ -55,7 +55,14 @@ def timeline(events):
     covered = 0
     repeated = overlaps = 0
     starts = set()
-    gaps = []
+    gaps, boundaries = [], []
+    preceding = initial
+
+    def gap(duration, left, right):
+        def label(item):
+            return dict(stage=item["stage"], number=item["number"]) if item else None
+        gaps.append(duration)
+        boundaries.append(dict(seconds=duration, left=label(left), right=label(right)))
     cr = min((e["finish"] for e in events if e["stage"] == "verify" and e["result"] in ("discussion", "final")
               and e.get("finish") is not None and first is not None and e["finish"] >= first), default=None)
     for e in ordered:
@@ -66,15 +73,17 @@ def timeline(events):
         if start < stop:
             overlaps += 1
         elif start > stop:
-            gaps.append(start - stop)
+            gap(start-stop, preceding, e)
+        if end > stop:
+            preceding = e
         covered += max(0, end - max(stop, start))
         stop = max(stop, end)
     # Absolute timestamps stay local. The first verdict is a candidate, not an assertion of CR quality.
     if last is not None and last > stop:
-        gaps.append(last-stop)
+        gap(last-stop, preceding, next(e for e in events if e["finish"] == last))
     return dict(span=last-first if last is not None else None, covered=covered if ordered else None,
                 unassigned=sum(gaps) if last is not None else None, largest_gaps=sorted(gaps, reverse=True)[:3],
-                overlaps=overlaps, repeated_starts=repeated, missing=len(events)-len(ordered),
+                gaps=boundaries, overlaps=overlaps, repeated_starts=repeated, missing=len(events)-len(ordered),
                 waiting_unknown=sum(e["wait"] is None for e in events),
                 first_verdict=cr-first if cr is not None and first is not None else None,
                 start_stage=initial["stage"] if initial else None,
@@ -124,6 +133,7 @@ def current(state, proofs, io, rechecked=None, active_mutation=False):
                 suites={k: counts[k] for k in ("unit", "integration")
                         if confirmed and type(counts.get(k)) is int and counts[k] >= 0},
                 reviewed_targets=len(mutation["targets"]) if confirmed else None,
+                reviewed_scenarios=len(mutation.get("scenarios", mutation["targets"])) if confirmed else None,
                 reviewed_individual=len(mutation.get("manual", [])) if confirmed else None,
                 pending_checks=[k for k in FAILURES if k in diagnostic.get("pending", [])],
                 failed=failure if failure in FAILURES else None,
@@ -133,6 +143,8 @@ def current(state, proofs, io, rechecked=None, active_mutation=False):
 def storage(task):
     """Count ordinary files inside one change. Never walk through links or disclose filenames."""
     files = size = skipped = 0
+    allocated = 0
+    sections = {"tmp":0, "backups":0, "other":0}
     queue = [task] if task.exists() else []
     while queue:
         try:
@@ -141,13 +153,19 @@ def storage(task):
                     if entry.is_dir(follow_symlinks=False):
                         queue.append(entry.path)
                     elif entry.is_file(follow_symlinks=False):
-                        size += entry.stat(follow_symlinks=False).st_size
+                        stat = entry.stat(follow_symlinks=False)
+                        size += stat.st_size
+                        category = {"tmp":"tmp", "mutation-backup":"backups"}.get(
+                            Path(entry.path).relative_to(task).parts[0], "other")
+                        sections[category] += stat.st_size
+                        if allocated is not None:
+                            allocated = allocated + stat.st_blocks * 512 if hasattr(stat, "st_blocks") else None
                         files += 1
                     else:
                         skipped += 1
         except OSError:
             skipped += 1
-    return dict(files=files, bytes=size, skipped=skipped)
+    return dict(files=files, bytes=size, skipped=skipped, allocated_bytes=allocated, section_bytes=sections)
 
 
 def readable(summary, state):

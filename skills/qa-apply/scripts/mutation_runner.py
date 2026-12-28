@@ -33,6 +33,7 @@ def module(path):
 io = module(HERE.with_name("mutation_io.py"))
 legacy = module(HERE.with_name("circus27.py"))
 checker = module(SKILLS / "unit-tests/scripts/mutation_check.py")
+scenarios = module(SKILLS / "unit-tests/scripts/spec_coverage.py")
 pc = handoff.pc
 require = io.require
 TASK = re.compile(r'^(\s*[-+*]\s+\[)([ xX])(\]\s+(\d+(?:\.\d+)*)[.)]?\s+)'
@@ -44,7 +45,7 @@ PHASES = ("before", "during", "after")
 SAME_SUITE = "Identical normalized Jest flags for test:int and test:unit. Check suite separation"
 
 
-def task_map(path):
+def task_map(path, *, errors=None):
     capability, rows, ids = None, {}, set()
     for index, line in enumerate(io.file(path).read_text(encoding="utf-8").splitlines()):
         if line.startswith("## "):
@@ -62,7 +63,60 @@ def task_map(path):
             rows[match[4]] = dict(file=match[7], level=level, name=name, index=index,
                                   ancestors=[capability, match[5]], title=match[6],
                                   column=match.start(2), done=match[2] != " ")
+            tail = line[match.end():]
+            try:
+                require(tail.count("qa-defer:") + tail.count("qa-target:") <= 1, "Use only one target or deferral")
+                contract = scenarios.target(tail)
+                if contract:
+                    rows[match[4]]["contract"] = contract
+                elif "qa-defer:" in tail:
+                    reason = tail.partition("qa-defer:")[2].strip()
+                    require(match[2] == " " and len(reason) >= 8, "Keep deferred tasks open with a reason")
+                    rows[match[4]]["deferred"] = reason
+            except ValueError as exc:
+                if errors is None:
+                    raise ValueError(f"{match[4]} - {exc}") from exc
+                errors.append(f"{match[4]} - {exc}")
+                rows[match[4]]["invalid"] = True
     return rows
+
+
+def targets(rows):
+    """Expand for evidence only. A task stays atomic and has exactly one checkbox."""
+    expanded, names = {}, set()
+    plain = {(*row["ancestors"], row["title"]) for row in rows.values()}
+    for label, row in rows.items():
+        variants = row.get("contract", {}).get("variants", [])
+        if not variants:
+            expanded[label] = row
+        for index, title in enumerate(variants, 1):
+            ident = (*row["ancestors"], title)
+            require(ident not in plain and ident not in names, "Ambiguous variant: " + title)
+            names.add(ident)
+            expanded[f"{label}@{index}"] = dict(row, parent=label, title=title, name=" ".join(ident))
+    selectors = set()
+    for entry in expanded.values():
+        key = entry["file"], entry["name"].casefold()
+        require(key not in selectors, "Ambiguous Jest name under case-insensitive filtering")
+        selectors.add(key)
+    return expanded
+
+
+def require_family(rows, labels):
+    parents = {rows[label]["parent"] for label in labels if rows[label].get("parent")}
+    missing = [k for k, row in rows.items() if row.get("parent") in parents and k not in labels]
+    require(not missing, "Missing mutation variants: " + ", ".join(missing))
+
+
+def approved(row, name, before=None, after=None, effect=None):
+    require(not row.get("deferred"), "Update deferred targets before execution")
+    spec = row.get("contract")
+    if spec:
+        require(spec["source"] == name, "Mutation source differs from the approved task")
+        if before is not None:
+            require((before, after, effect) == (spec["before"], spec["after"], spec["effect"]),
+                    "Mutation differs from approved property: " + spec["property"])
+    return spec
 
 
 def path_in_module(root, name):
@@ -136,12 +190,23 @@ def jest_inputs(root, package=None):
     return paths
 
 
-def implementation(root, name, protected):
+def implementation(root, name, protected, *, hook=False, package=None):
     path = path_in_module(root, name)
     # Match config as a path/name component (jest.config, appConfig), not a verb like configure.
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", path.stem)
     tokens = set(re.split(r"[^a-z0-9]+", words.casefold()))
     forbidden = {"config", "configs", "configuration", "jest", "setup", "teardown", "mocks", "mock"}
+    manifest = io.local(root / "package.json")
+    declared = (package if package is not None else io.load(manifest) if manifest.is_file() else {}).get("install")
+    if not hook and isinstance(declared, list):
+        require(not any(isinstance(k, str) and k and path in ((root / k).resolve(), (root / "install" / k).resolve())
+                        for k in declared), "Declared product hooks require isolated mode")
+    if hook:
+        require(isinstance(declared, list) and Path(name).parent == Path("install")
+                and name.endswith((".js", ".cjs")) and
+                (name in declared or path.name in declared or "./" + name in declared),
+                "Require a declared module.install hook under install/")
+        forbidden.remove("setup")
     require(SOURCE.search(path.name) and not TEST.search(path.name) and path not in protected
             and not path.stem.casefold().endswith(("config", "configuration"))
             and not tokens.intersection(forbidden)
@@ -174,6 +239,47 @@ def jest_flags(root, level, package):
         config = path_in_module(root, Path(value).as_posix())
         flags = ["--config", str(config)]
     return flags + ["--ci", "--runInBand", "--coverage=false", "--testLocationInResults"]
+
+
+def hook_settings(root, package):
+    """Check both entry points as data before allowing Jest to evaluate either config."""
+    allowed = {"rootDir", "roots", "testMatch", "testRegex", "testPathIgnorePatterns",
+               "coveragePathIgnorePatterns", "collectCoverage", "collectCoverageFrom", "coverageProvider",
+               "coverageReporters", "coverageThreshold", "coverageDirectory", "moduleFileExtensions",
+               "clearMocks", "restoreMocks", "resetMocks", "resetModules", "verbose", "testEnvironment",
+               "testTimeout", "cache", "maxWorkers", "bail", "displayName", "transform"}
+    for level in ("unit", "int"):
+        flags = jest_flags(root, level, package)
+        if "--config" in flags:
+            paths = [Path(flags[1])]
+        else:
+            paths = list(root.glob("jest.config.*"))
+            require(len(paths) + int("jest" in package) <= 1, "Ambiguous Jest config for product hook")
+        settings = package.get("jest", {})
+        if paths:
+            config = io.file(paths[0])
+            require(config.suffix in (".js", ".cjs", ".json"), "Unsupported hook config. Use qa-defer")
+            raw = config.read_text(encoding="utf-8").strip()
+            if config.suffix != ".json":
+                # Only a single literal object. Do not execute code to discover imports.
+                match = re.fullmatch(r"module\.exports\s*=\s*(\{.*\})\s*;?", raw, flags=re.S)
+                require(match, "Product hooks require a declarative Jest config without imports")
+                def literal(token):
+                    word = token[0]
+                    if word.startswith("'"):
+                        return json.dumps(word[1:-1])
+                    if word.startswith('"'):
+                        return word
+                    return json.dumps(word)
+                raw = re.sub(r""""(?:[^"\\\r\n]|\\.)*"|'[^'\\\r\n]*'|[a-zA-Z_]\w*(?=\s*:)""",
+                             literal, match[1])
+            settings = json.loads(raw, object_pairs_hook=io.unique)
+        require(isinstance(settings, dict) and set(settings) <= allowed and
+                settings.get("testEnvironment", "node") in ("node", "jest-environment-node") and
+                settings.get("transform", {}) == {} and
+                all(x in ("json", "json-summary", "text", "text-summary", "html", "lcov", "lcovonly", "clover")
+                    for x in settings.get("coverageReporters", [])),
+                "Use qa-defer for custom Jest code or setup in a product hook project")
 
 
 def local_version(root):
@@ -257,6 +363,26 @@ def save_probe(root, state):
     return result
 
 
+def contract_id(label, row):
+    return io.key([label, row["file"], row["level"], row["ancestors"], row["title"], row["contract"]])
+
+
+def template(state):
+    """Emit an unexecutable draft. Never invent or auto-approve line numbers and matchers."""
+    rows = targets(task_map(Path(state["directory"]) / "tasks.md"))
+    groups, excluded = [], []
+    for label, row in rows.items():
+        spec = row.get("contract")
+        if not spec:
+            excluded.append(label)
+            continue
+        reuse = "never" if row["level"] == "int" or spec.get("hook") else "exact"
+        groups.append(dict(source=spec["source"], before=spec["before"], after=spec["after"], reuse=reuse,
+                           targets=[dict(task=label, contract=contract_id(label, row),
+                                         line=None, matcher=None, then=spec["effect"])]))
+    return dict(status="draft", excluded=excluded, draft=dict(plan_id=state["plan_id"], adapter="auto", groups=groups))
+
+
 def group_key(job):
     return tuple(job[k] for k in ("source", "before", "after", "file", "level", "reuse"))
 
@@ -289,10 +415,14 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
         require(isinstance(group, dict) and set(group) == {"source", "before", "after", "reuse", "targets"}
                 and group["reuse"] in ("never", "exact", "isolated-unit"), "Bad mutation group")
         name = group["source"]
-        if name not in sources:
-            path = implementation(root, name, protected)
-            sources[name] = (path, path.read_bytes())
-        source, original = sources[name]
+        require(isinstance(group["targets"], list) and group["targets"], "Missing targets")
+        require(all(isinstance(t, dict) and isinstance(t.get("task"), str) for t in group["targets"]),
+                "Missing task in mutation target")
+        hook = all(tasks.get(t["task"], {}).get("contract", {}).get("hook") for t in group["targets"])
+        if (name, hook) not in sources:
+            path = implementation(root, name, protected, hook=hook, package=package)
+            sources[name, hook] = (path, path.read_bytes())
+        source, original = sources[name, hook]
         before, after = group["before"], group["after"]
         require(isinstance(before, str) and isinstance(after, str) and before.strip()
                 and before != after and "\n" not in before + after and "\r" not in before + after
@@ -301,10 +431,18 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
         targets, pair = [], None
         require(isinstance(group["targets"], list) and group["targets"], "Missing targets")
         for t in group["targets"]:
-            require(set(t) == {"task", "matcher", "line", "then"} and t["task"] in tasks
-                    and t["task"] not in seen, "Unknown or duplicate task")
+            require(isinstance(t, dict) and t.get("task") in tasks and t["task"] not in seen,
+                    "Unknown or duplicate task")
+            fields = {"task", "matcher", "line", "then"}
+            if "contract" in tasks[t["task"]]:
+                fields.add("contract")
+                require(t.get("contract") == contract_id(t["task"], tasks[t["task"]]),
+                        "Stale target. Rebuild --template before running Jest")
+            require(set(t) == fields, "Unexpected target fields")
             seen.add(t["task"])
             row = tasks[t["task"]]
+            contract = approved(row, name, before, after, t.get("then"))
+            require(bool((contract or {}).get("hook")) == hook, "Separate hook and in-place mutations")
             require(selectors[row["file"], row["name"].casefold()] == 1,
                     "Duplicate test names under case-insensitive filtering")
             current = (row["file"], row["level"])
@@ -333,8 +471,16 @@ def groups(root, spec, tasks, *, inputs=None, package=None, test_bytes=None):
         flags = flags_by_level[pair[1]]
         require(not source.name.casefold().startswith("jest.") and
                 ("--config" not in flags or not source.samefile(flags[1])), "Cannot mutate a Jest config")
-        jobs.append(dict(group, file=pair[0], level=pair[1], targets=targets, flags=flags, adapter=adapter))
+        job = dict(group, file=pair[0], level=pair[1], targets=targets, flags=flags, adapter=adapter)
+        if hook:
+            require(group["reuse"] == "never" and len(targets) == 1, "Use a fresh single hook per group")
+            job["hook"] = True
+        jobs.append(job)
+    require_family(tasks, seen - set(manual))
+    if any(row.get("contract", {}).get("hook") for row in tasks.values()):
+        hook_settings(root, package)
     if combine:
+        require(not any(j.get("hook") for j in jobs), "Do not merge isolated hooks")
         # Only combine explicitly approved independent tests of the exact same edit.
         # One file, level, assertion per target and identical reuse policy per launch.
         merged = {}
@@ -467,11 +613,45 @@ def unit_footprint(job, parts, whole):
     return whole
 
 
+def target_issues(spec, tasks):
+    """Report all stale structured targets together before inspecting a Jest installation."""
+    require(isinstance(spec, dict) and isinstance(spec.get("groups"), list), "Expected a list of mutation groups")
+    issues, seen = [], set()
+    for group in spec["groups"]:
+        if not isinstance(group, dict) or not isinstance(group.get("targets"), list):
+            issues.append("invalid group or targets")
+            continue
+        for item in group["targets"]:
+            label = item.get("task") if isinstance(item, dict) else None
+            if not isinstance(label, str) or label not in tasks or label in seen:
+                issues.append(str(label) + " - unknown or repeated task")
+                continue
+            seen.add(label)
+            row = tasks[label]
+            if row.get("deferred"):
+                issues.append(label + " - deferred")
+            elif "contract" in row:
+                fields = [k for k in ("source", "before", "after") if group.get(k) != row["contract"][k]]
+                if item.get("then") != row["contract"]["effect"]:
+                    fields.append("effect")
+                if item.get("contract") != contract_id(label, row):
+                    fields.append("contract")
+                if fields:
+                    issues.append(label + " - " + ", ".join(fields))
+            elif "contract" in item:
+                issues.append(label + " - target removed")
+    return issues
+
+
 def context(state, spec, files=None, *, measured=None):
     root, task = Path(state["module"]), Path(state["task"])
-    require("begin" in state["current"] and spec["plan_id"] == state["plan_id"],
-            "Needs the current approved plan")
-    tasks = task_map(Path(state["directory"]) / "tasks.md")
+    require("begin" in state["current"], "Needs the current approved plan")
+    tasks = targets(task_map(Path(state["directory"]) / "tasks.md"))
+    issues = target_issues(spec, tasks)
+    if spec.get("plan_id") != state["plan_id"]:
+        issues.insert(0, "Needs the current approved plan. Rebuild targets for plan_id " + state["plan_id"])
+    require(not issues, "Stale target. Rebuild --template before Jest. Do not copy the ID into obsolete edits. " +
+            " | ".join(issues))
     package = io.load(root / "package.json")
     inputs = jest_inputs(root, package)
     test_bytes = {}
@@ -568,6 +748,57 @@ def check_route(root, change, *, capture_files=None, capture_log=None):
     return state
 
 
+def hook_files(job, folder, phase):
+    source = folder / ("hook-" + phase) / "module" / job["source"]
+    trace = folder / (phase + ".hook.json")
+    original = "source.mutant" if phase == "during" else "source.orig"
+    return source, trace, io.file(folder / original).read_bytes()
+
+
+def hook_proof(job, folder, phases=PHASES):
+    checks, fixtures = {}, set()
+    for phase in phases:
+        source, trace, data = hook_files(job, folder, phase)
+        require(io.local(trace).is_file(), "Missing successful child trace in " + phase)
+        body = io.load(trace)
+        require(io.file(source).read_bytes() == data and body.get("source") == str(source)
+                and body.get("sha") == io.sha(data) and type(body.get("code")) is int and body["code"] == 0
+                and re.fullmatch("[a-f0-9]{64}", body.get("fixtures", "")),
+                "Missing or mismatched compiled hook version in " + phase)
+        fixtures.add(body["fixtures"])
+        for path in (source, trace):
+            checks[path.relative_to(folder).as_posix()] = pc.digest(path)
+    require(len(fixtures) == 1, "Hook fixtures differ across phases")
+    checks.update(io.hook_outputs(folder))
+    return checks
+
+
+def hook_config(root, command, package, jobs, timeout):
+    hooks = {str(root / job["source"]) for job in jobs if job.get("hook")}
+    if not hooks:
+        return 0
+    hook_settings(root, package)
+    for level in ("unit", "int"):
+        config = subprocess.run([*command, *jest_flags(root, level, package), "--showConfig"],
+                                cwd=root, env=io.environment(), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=timeout, check=True)
+        data = json.loads(config.stdout, object_pairs_hook=io.unique)
+        require(len(data["configs"]) == 1 and data["configs"][0]["rootDir"] == str(root),
+                "Expected one local Jest project for hooks")
+        # Even an innocently named local preloader can import the product hook indirectly.
+        for key in ("setupFiles", "setupFilesAfterEnv", "globalSetup", "globalTeardown"):
+            require(not data["configs"][0].get(key) and not data["globalConfig"].get(key),
+                    "Isolated product hooks require a dedicated Jest project without other setup scripts")
+        for options in (data["configs"][0], data["globalConfig"]):
+            for key in ("setupFiles", "setupFilesAfterEnv", "globalSetup", "globalTeardown", "runner",
+                        "testRunner", "testEnvironment", "transform", "resolver", "reporters", "snapshotSerializers",
+                        "testResultsProcessor", "watchPlugins", "dependencyExtractor"):
+                rendered = json.dumps(options.get(key), ensure_ascii=False)
+                require(not any(h in rendered or Path(h).name in rendered for h in hooks),
+                        "Product hook participates in Jest configuration")
+    return 2
+
+
 def stage(job, command, root, directory, phase, timeout, attempts):
     pattern = "|".join(re.sub(r"([.*+?^$}{()\[\]|\\])", r"\\\1", t["name"]) for t in job["targets"])
     report = directory / (phase + ".json")
@@ -576,12 +807,23 @@ def stage(job, command, root, directory, phase, timeout, attempts):
     require(not report.exists(), "Use a fresh report destination")
     start = time.monotonic()
     try:
-        code, seconds = io.timed_process(argv, root, directory / (phase + ".log"), timeout)
+        extra = {}
+        if job.get("hook"):
+            source, trace, raw = hook_files(job, directory, phase)
+            io.local(source.parent).mkdir(mode=0o700, parents=True, exist_ok=False)
+            io.put(source, raw)
+            extra["hook"] = dict(JEST_QA_HOOK=str(source), JEST_QA_TRACE=str(trace),
+                                 JEST_QA_PROBE=str(io.file(HERE.with_name("hook_probe.cjs"))))
+        code, seconds = io.timed_process(argv, root, directory / (phase + ".log"), timeout, **extra)
     except subprocess.TimeoutExpired:
         attempts.append(dict(id=directory.name, phase=phase, timeout=True,
                              seconds=round(time.monotonic() - start, 4)))
         raise
     attempts.append(dict(id=directory.name, phase=phase, code=code, seconds=seconds))
+    if job.get("hook"):
+        # A failed mutant still requires an independent restoration check. Do not
+        # misreport the first failure as an error in the restored phase.
+        hook_proof(job, directory, ("before", phase) if phase != "before" else (phase,))
     require(code == int(phase == "during"), "Unexpected Jest exit in " + phase + ": " + str(code))
     data = io.load(report)
     if job["adapter"] == "circus27":
@@ -626,6 +868,9 @@ def verify_group(state, job, identifier, codes, *, receipt=None):
                             original=folder / "source.orig", changed=folder / "source.mutant",
                             supplement=(lambda path, data: legacy.supplement(io, path, data)) if extra else None,
                             targets=job["targets"], codes=codes, **files))
+    if job.get("hook"):
+        require(meta.get("isolated") is True, "Missing hook isolation")
+        proof["isolated"] = hook_proof(job, folder)
     if extra:
         proof["circus27"] = legacy.hashes(io, folder)
     return proof
@@ -642,6 +887,8 @@ def measure(state, job, command, timeout, attempts, *, with_timing=False, bounda
     start = time.monotonic()
     failure = None
     for phase in PHASES:
+        if "position" in job:
+            job["position"].update(phase=phase)
         require(pc.digest(io.file(test)) == test_hash, "Test file changed")
         if phase == "during":
             with io.mutated(state, meta):
@@ -660,6 +907,8 @@ def measure(state, job, command, timeout, attempts, *, with_timing=False, bounda
             boundary()
             times["input_checks"] = times.get("input_checks", 0) + round(time.monotonic()-check_started, 6)
     if failure:
+        if "position" in job:
+            job["position"].update(phase="during")
         raise failure
     result = verify_group(state, job, folder.name, codes)
     times["elapsed"] = round(time.monotonic() - start, 4)
@@ -776,6 +1025,7 @@ def prepare(state, spec, fresh, files=None, *, journal=None):
         except (OSError, ValueError, TypeError, KeyError):
             pass  # Corrupt or incomplete results cannot supply a replay.
     cache = {} if fresh else previous(task, journal, wanted, last)
+    trace = io.proof_chain(journal) if cache else None
     pending, reasons = [], []
     for job in batch["jobs"]:
         reason = "forced" if fresh else "no-reuse" if job["reuse"] == "never" else (
@@ -785,6 +1035,8 @@ def prepare(state, spec, fresh, files=None, *, journal=None):
             item = job["editorial"]
         if item:
             try:
+                folder = io.folder(task, "mutation-backup", item["id"])
+                io.check_chain(trace, io.load(folder / "meta.json"), item, job["targets"])
                 recheck(state, job, item)
                 reason = "reused"
             except (ValueError, KeyError, OSError, TypeError, IndexError, AttributeError):
@@ -831,7 +1083,9 @@ def overview(batch):
                 existing_run=batch.get("existing_run"), timings=batch.get("timings", {}),
                 reuse_reasons=batch.get("reuse_reasons", []),
                 individual=batch.get("individual", []),
-                extra_helpers=["assertions27.cjs", "circus27.cjs"] if jobs[0]["adapter"] == "circus27" else [],
+                extra_helpers=(["assertions27.cjs", "circus27.cjs"] if jobs[0]["adapter"] == "circus27" else [])
+                              + (["hook_probe.cjs"] if any(j.get("hook") for j in jobs) else []),
+                next_action="reuse-accepted" if batch.get("existing_run") else "review-preview-before-execute",
                 review_before_combining=suggestions,
                 saved_by_grouping=grouping_savings(batch),
                 targets=sum(len(j["targets"]) for j in jobs),
@@ -852,12 +1106,27 @@ def execute(state, spec, batch, args):
     start = time.monotonic()
     run = io.folder(Path(state["task"]), "mutation-runs", uuid.uuid4().hex, create=True)
     attempts = []
+    batch["position"] = dict(phase="configuration")
     try:
         return execute_groups(state, spec, batch, args, start, run, attempts)
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         # Diagnostics only. Never publish an incomplete result as a reusable receipt.
         if not (run / "result.json").exists():
+            try:
+                pending = unfinished(Path(state["task"]))
+            except (OSError, ValueError):
+                pending = True
+            phase = batch["position"]["phase"]
+            reason = ("restoration" if pending else
+                      "timeout" if isinstance(error, subprocess.TimeoutExpired) else
+                      "interrupted" if isinstance(error, (KeyboardInterrupt, InterruptedError)) else
+                      "input-change" if "changed" in str(error).casefold() else
+                      "survived" if phase == "during" and "Unexpected Jest exit in during: 0" in str(error) else
+                      "configuration" if phase == "configuration" else "verification")
             io.put(run / "stopped.json", dict(id=run.name, status="stopped", error=type(error).__name__,
+                   position=batch["position"], category=reason, restoration="pending" if pending else "no-active-edit",
+                   plan_id=state["plan_id"], files_id=state["files_id"],
+                   next="recover-mutation" if pending else "inspect-target",
                    adapter=batch["jobs"][0]["adapter"], planned_launches=3 * batch["reuse"].count(None),
                    launches=len(attempts), attempts=attempts, elapsed=round(time.monotonic()-start, 4)))
         raise
@@ -890,6 +1159,7 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
     # Never evaluate project config in preview, --check, or from the routing helper.
     extras = {}
     config_start = time.monotonic()
+    hook_calls = hook_config(root, batch["command"], io.load(root / "package.json"), batch["jobs"], args.timeout)
     for job, cached in zip(batch["jobs"], batch["reuse"]):
         flags = tuple(job["flags"])
         if not cached and job["adapter"] == "circus27" and flags not in extras:
@@ -906,9 +1176,10 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
     def boundary():
         require(unchanged(check_route(root, state["change"])), "Batch inputs changed between phases")
 
-    if extras:
+    if extras or hook_calls:
         boundary()
     for job, cached in zip(batch["jobs"], batch["reuse"]):
+        batch["position"] = dict(group=len(stats)+1, tasks=[t["task"] for t in job["targets"]], phase="inputs")
         # No project code runs between adjacent cache hits. Keep a fresh boundary
         # before each actual launch, before checkpoints and before committing the run.
         if not cached or checkpoint:
@@ -925,7 +1196,7 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
             start_attempt()
         elif not cached and not forced(job):
             io.journal(task, "QM-TRY | " + job["key"] + " | " + ",".join(t["task"] for t in job["targets"]))
-        launch = dict(job, flags=job["flags"] + extras.get(tuple(job["flags"]), []))
+        launch = dict(job, flags=job["flags"] + extras.get(tuple(job["flags"]), []), position=batch["position"])
         if cached:
             if attempts or extras or job.get("editorial"):
                 recheck(state, job, cached)
@@ -959,7 +1230,7 @@ def execute_groups(state, spec, batch, args, start, run, attempts):
                          for job in batch["jobs"] for t in job["targets"]},
                   saved_by_grouping=grouping_savings(batch),
                   adapter=batch["jobs"][0]["adapter"], planned_launches=3 * batch["reuse"].count(None),
-                  metrics=stats, launches=len(attempts), config_launches=2 * len(extras),
+                  metrics=stats, launches=len(attempts), config_launches=2 * len(extras) + hook_calls,
                   elapsed=round(time.monotonic() - start, 4))
     io.put(run / "result.json", result)
     io.journal(task, "QM-RUN | " + run.name + " | " + io.key(result))
@@ -983,7 +1254,11 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
             and spec.get("individual", []) == result.get("individual", []),
             "Recheck the current versions and run a new batch")
     ids = set()
+    require(not unfinished(task, log), "Unresolved mutation. Inspect mutations.md")
+    trace = io.proof_chain(log)
     for job, item in zip(batch["jobs"], result["evidence"]):
+        folder = io.folder(task, "mutation-backup", item["id"])
+        io.check_chain(trace, io.load(folder / "meta.json"), item, job["targets"])
         recheck(state, job, item)
         require("QM-PROOF | " + item["id"] + " | " + item["checksum"] in log, "Missing proof entry")
         ids.update(t["task"] for t in job["targets"])
@@ -1012,7 +1287,7 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
             row = batch["tasks"][label]
             index, column = row["index"], row["column"]
             line = rows[index]
-            require(TASK.match(line) and TASK.match(line)[4] == label, "Task moved")
+            require(TASK.match(line) and TASK.match(line)[4] == row.get("parent", label), "Task moved")
             if not row["done"]:
                 rows[index] = line[:column] + "x" + line[column+1:]
         updated = "".join(rows).encode("utf-8")
@@ -1026,7 +1301,7 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
                 io.replace(path, raw, updated, slot)
     else:
         require(marker in log, "No semantic acceptance for this run")
-    after = task_map(Path(state["directory"]) / "tasks.md")
+    after = targets(task_map(Path(state["directory"]) / "tasks.md"))
     require(all(after[label]["done"] for label in ids), "Tasks not checked")
     return dict(status="accepted", run=run.name, tasks=sorted(ids), launches=result["launches"],
                 files_id=state["files_id"], plan_id=state["plan_id"])
@@ -1035,10 +1310,12 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
 def individual_plan(state, label, name):
     """Prepare paths and literals only. Never write a journal entry or predict an outcome."""
     root, task = Path(state["module"]), Path(state["task"])
-    rows = task_map(Path(state["directory"]) / "tasks.md")
+    rows = targets(task_map(Path(state["directory"]) / "tasks.md"))
     require(label in rows and (not partial_evidence(state) or rows[label]["done"]), "Check task and route")
     require(isinstance(name, str) and name.isprintable() and "|" not in name, "Use --source with a relative path")
     row = rows[label]
+    meta = approved(row, name)
+    require(not meta or not meta.get("hook"), "Product hooks require the isolated batch runner")
     require(sum(r["file"] == row["file"] and r["name"].casefold() == row["name"].casefold()
                 for r in rows.values()) == 1, "Ambiguous Jest name under case-insensitive filtering")
     source = implementation(root, name, jest_inputs(root) | {root / r["file"] for r in rows.values()})
@@ -1084,6 +1361,14 @@ def individual_proof(state, row, data, log, protected=None):
             require(len(fields) == 4 and label not in fields[3].split(","),
                     "A later batch attempt invalidates individual evidence for " + label)
     folder = io.local(task / "mutation-individual" / identifier)
+    contract = approved(row, data["source"])
+    if contract:
+        require(not contract.get("hook"), "Missing isolated hook proof")
+        original = io.file(folder / "source.orig").read_bytes()
+        mutant = io.file(folder / "source.mutant").read_bytes()
+        old, new = contract["before"].encode(), contract["after"].encode()
+        require(original.count(old) == 1 and mutant == original.replace(old, new, 1),
+                "Individual mutation differs from plan")
     reports = {phase:io.file(folder / (phase+".json")) for phase in PHASES}
     target = dict(name=row["name"], title=row["title"], ancestors=row["ancestors"], matcher=matcher, line=line)
     extras = [folder / (p + ".json" + suffix) for p in PHASES for suffix in (".circus", ".assertions")]
@@ -1102,7 +1387,7 @@ def verified_targets(state, *, strict=False, files=None, bindings=None):
     task = Path(state["task"])
     log = io.read_journal(task)
     require(not unfinished(task, log), "Unresolved mutation. Inspect mutations.md")
-    rows = task_map(io.file(Path(state["directory"]) / "tasks.md"))
+    rows = targets(task_map(io.file(Path(state["directory"]) / "tasks.md")))
     expected = {k for k, row in rows.items() if row["done"]}
     manual, identifiers, protected = {}, {}, None
     body = io.file(Path(state["reports"]["apply"]["path"])).read_text(encoding="utf-8")
@@ -1140,6 +1425,9 @@ def verified_targets(state, *, strict=False, files=None, bindings=None):
                                  for row in rows.values() if row["done"]])
     mode = "mixed" if manual and covered else "manual-review-required" if manual else "batch" if covered else "none"
     proof = dict(mode=mode, targets=sorted(actual), manual=sorted(manual), proof=io.key([manual, result]))
+    if any("contract" in rows[k] for k in actual):
+        proof["scenarios"] = sorted({rows[k].get("parent", k) for k in actual})
+        proof["properties"] = {k:rows[k]["contract"]["property"] for k in actual if "contract" in rows[k]}
     if result:
         # Compare actual proofs on resubmission, retaining the full run binding for Verify.
         proof["evidence_id"] = io.key([manual, sorted(io.key(item) for item in result["evidence"])])
@@ -1152,6 +1440,8 @@ def suite_evidence(root, args):
     require(automatic_adapter(root, local_version(root)) == "circus27", "Expected local Jest 27.5.1")
     levels = ("integration", "unit") if args.suite_evidence == "both" else (args.suite_evidence,)
     package = io.load(root / "package.json")
+    if any(row.get("contract", {}).get("hook") for row in task_map(Path(state["directory"]) / "tasks.md").values()):
+        hook_settings(root, package)
     plans = {level: jest_flags(root, "int" if level == "integration" else level, package) for level in levels}
     require(len(plans) == 1 or plans["integration"] != plans["unit"], SAME_SUITE)
     command = io.executable(root)
@@ -1209,6 +1499,7 @@ def main():
     parser.add_argument("--source", help="Module-relative implementation file for --individual-plan")
     mode.add_argument("--individual-plan", metavar="TASK", help="Preview one individual mutation without writes")
     mode.add_argument("--probe", action="store_true", help="inspect local Jest without running it")
+    mode.add_argument("--template", action="store_true", help="read-only skeleton for the approved tasks")
     mode.add_argument("--suite-evidence", choices=("unit", "integration", "both"), help="measure full Jest 27 suites")
     mode.add_argument("--execute", metavar="PREVIEW", help="run the approved preview")
     mode.add_argument("--check", metavar="RUN", help="verify saved evidence without writing")
@@ -1219,6 +1510,8 @@ def main():
     root = Path.cwd().resolve()
     require(not args.record or args.probe, "--record requires --probe")
     require((args.individual_plan is None) == (args.source is None), "Use --individual-plan and --source together")
+    if args.template:
+        return template(check_route(root, args.change))
     if args.individual_plan is not None:
         return individual_plan(check_route(root, args.change), args.individual_plan, args.source)
     if args.probe:

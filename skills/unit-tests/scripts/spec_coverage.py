@@ -32,6 +32,74 @@ def norm(text):
     return ' '.join(unicodedata.normalize('NFC', str(text)).split())
 
 
+def target(body):
+    """Single source of scenario variants and approved fault details. Never infer rows from a run."""
+    if body.count('qa-target:') + body.count('qa-defer:') > 1:
+        raise ValueError('Choose exactly one qa-target or qa-defer')
+    prefix, marker, value = body.partition('qa-target:')
+    if not marker:
+        return None
+    data = json.loads(value, object_pairs_hook=unique_fields)
+    required = {'source', 'property', 'effect', 'observe', 'before', 'after'}
+    if not isinstance(data, dict) or set(data) - {'variants', 'hook', 'until'} != required:
+        raise ValueError('qa-target needs source, property, effect, observe, before, after')
+    for key in required | ({'until'} & data.keys()):
+        item = data[key]
+        if not isinstance(item, str) or not item.isprintable() or (key != 'after' and not item.strip()):
+            raise ValueError('Invalid qa-target field ' + key)
+    if (len(data['effect'].strip()) < 8 or data['before'] == data['after']
+            or type(data.get('hook', False)) is not bool):
+        raise ValueError('Check qa-target effect, hook flag and actual source change')
+    if 'until' in data and data['observe'] == data['until']:
+        raise ValueError('The effect is erased before the assertion. Observe the previous step')
+    if 'variants' in data:
+        names = data['variants']
+        if (not isinstance(names, list) or len(names) < 2 or not all(
+                isinstance(s, str) and s and s.isprintable() and norm(s) == s for s in names)
+                or len(set(s.casefold() for s in names)) != len(names)):
+            raise ValueError('List distinct, exact it.each titles in variants')
+    return data
+
+
+def map_variants(rows, keys, tests):
+    """Require the exact full set first. Collapse to one representative for the legacy 1:1 check."""
+    planned = {}
+    ordinary = {tuple(key) for key in keys}
+    for level, cap, body in rows:
+        meta = target(body)
+        if not meta or 'variants' not in meta:
+            continue
+        match = re.match(r'«([^»]+)» / «([^»]+)» - ', body)
+        if not match or (cap, *match.groups()) not in ordinary:
+            raise ValueError('Unbound parameterized scenario')
+        key = (cap, *match.groups())
+        for title in meta['variants']:
+            actual = (*key[:2], title)
+            if actual in planned or actual in ordinary:
+                raise ValueError('Ambiguous variant title: ' + title)
+            planned[actual] = key, level
+    if not planned:
+        return tests
+    seen, groups, result, emitted = set(), {}, [], set()
+    for t in tests:
+        key = (*t['ancestors'], t['title'])
+        if key not in planned:
+            result.append(t)
+            continue
+        owner, level = planned[key]
+        if (key in seen or t['run'] != level or t['status'] != 'passed' or t.get('failing')
+                or t.get('raw_title', t['title']) != t['title'] or t.get('raw_parents', t['ancestors']) != t['ancestors']
+                or groups.setdefault(owner, t['file']) != t['file']):
+            raise ValueError('Duplicate, failing or misplaced variant: ' + t['title'])
+        seen.add(key)
+        if owner not in emitted:
+            emitted.add(owner)
+            result.append(dict(t, title=owner[2]))
+    if seen != set(planned):
+        raise ValueError('Missing variants: ' + ', '.join(sorted(k[2] for k in set(planned)-seen)))
+    return result
+
+
 def delta_requirements(delta):
     return delta.get('requirements') or [delta.get('requirement') or {}]
 
@@ -149,7 +217,8 @@ def tests_from_jest(data, report, number):
                     or type(a.get('numPassingAsserts')) is not int or a['numPassingAsserts'] <= 0
                     or a.get('failing') is not False or a.get('failureMessages') or a.get('failureDetails')):
                 broken.append(path + ' (повтор, пустой тест или неполные данные Jest)')
-            tests.append(dict(file=path, run=number, ancestors=list(map(norm, ancestors)),
+            tests.append(dict(file=path, run=number, raw_title=title, raw_parents=ancestors,
+                              ancestors=list(map(norm, ancestors)),
                               title=norm(title), status=a['status'], failing=bool(a.get('failing'))))
     for k, count in (('numTotalTests', len(tests)), ('numTotalTestSuites', len(suites)),
                      ('numPassedTests', len(tests)), ('numPassedTestSuites', len(suites)),
@@ -304,6 +373,8 @@ def compare(args, *, emit=print, details=None):
             dups.add(f'{capability} / «{req}» / «{sc}»')
         seen.add(key)
     unique = list(dict.fromkeys((norm(c), norm(r), norm(s)) for c, r, s in scenarios))
+    if args.tasks:
+        tests = map_variants(task_rows(args.tasks), unique, tests)
     current = {(c, r) for c, r, _ in unique}
 
     missing, outside, failed, skipped, known_bugs, ok = [], [], [], [], [], []

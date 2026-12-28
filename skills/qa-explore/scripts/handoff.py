@@ -13,8 +13,8 @@ sys.dont_write_bytecode = True
 source = Path(__file__).resolve().with_name('plan_check.py')
 _modules = {}
 _self = sys.modules.get(__name__) if __name__ == '__main__' else None
-KIT_VERSION = "2026.12.26.1"
-RECEIPT_VERSION = 2
+KIT_VERSION = "2026.12.28.1"
+RECEIPT_VERSION = 3
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')
 VERDICTS = {'plan': {'ok', 'changes', 'limited'}, 'begin': {'started'},
@@ -179,7 +179,10 @@ def reports(task, history=None, *, context=None):
                 if not proof or proof['result'] != row['result']:
                     raise ValueError('Damaged review receipt')
                 if role == 'tests' and context is not None and proof.get('verified'):
-                    context["targets"] = (proof.get('mutations') or {}).get('targets', [])
+                    mutation = proof.get('mutations') or {}
+                    context["targets"] = mutation.get("scenarios", mutation.get("targets", []))
+                if proof.get("schema") != RECEIPT_VERSION or proof.get("kit") != KIT_VERSION:
+                    row["incompatible"] = True
                 if 'categories' in proof:
                     row['categories'] = proof['categories']
                 anchor = proof.get('baseline')
@@ -398,6 +401,9 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
             break
         if role in ('apply', 'tests', 'verify') and row['state'] != sid:
             break
+        if row.get("incompatible"):
+            base["version_issue"] = role
+            break
         if row.get('baseline_lost'):
             break
         if role in ('plan', 'tests') and row['result'] == 'ok' and not row.get('confirmed'):
@@ -463,6 +469,8 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
         state['delivery'] = dict(key=key, draft=str(task / ('apply-draft-' + key + '.md')))
     if for_chat:
         state['kit'] = KIT_VERSION
+        if state.get("version_issue"):
+            state["compatibility"] = "Read history only. Use one kit version. Renew " + state["version_issue"] + " review."
         try:
             runner = helper('qa-apply/scripts/mutation_runner.py')
             state['active_mutation'] = runner.unfinished(task)
@@ -474,10 +482,27 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
                 accepted = unchanged and chain['tests']['result'] == 'ok'
                 if unchanged is False:
                     state['route'] = dict(action='review-tests', reason='Сверьте актуальность доказательств до продолжения.')
+            rows = runner.task_map(folder / "tasks.md")
             state['progress'] = helper('qa-explore/scripts/layout.py').progress(
-                folder, runner, detail=task_status,
+                folder, runner, detail=task_status, rows=rows,
                 reviewed=context.get("targets") if accepted else None, version=sid)
-        except (ValueError, OSError, RuntimeError) as error:
+            if "begin" in current and "apply" not in current and not state["active_mutation"]:
+                mutation = local(task / "mutation-plan.json")
+                draft = runner.io.load(mutation) if mutation.is_file() else None
+                if draft is None:
+                    state["next_check"] = ("mutation_runner.py --template" if any("contract" in r for r in rows.values())
+                                           else "Choose applicable batch or individual checks before preview.")
+                else:
+                    differences = runner.target_issues(draft, runner.targets(rows))
+                    if draft.get("plan_id") != pid or differences:
+                        state["mutation_plan"] = "stale"
+                        state["target_issues"] = differences
+                        state["next_check"] = "Preserve the draft, compare targets and rebuild with mutation_runner.py --template."
+                    else:
+                        flags = " --individual" if draft.get("individual") else ""
+                        state["next_check"] = "coverage_gate.py --lists INT UNIT --preview" + flags
+                        state["direct_preview"] = "mutation_runner.py (when both list checks already passed)"
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError) as error:
             state['progress_error'] = str(error)
     if for_chat and 'tests' not in chain and history.get('tests'):
         # A new plan supersedes readiness, but cannot close the old reviewer's IDs.

@@ -72,45 +72,23 @@ def read_policy(design, root=None):
     return policy
 
 
-def compare(policy, config, summary, root, inventory):
-    expected, goals, baseline = scope_targets(policy, root)
-    glob = config["globalConfig"]
-    require(glob["rootDir"] == str(root) and len(config["configs"]) == 1
-            and config["configs"][0]["rootDir"] == str(root), "Wrong Jest root or multiple projects")
-    require(glob.get("collectCoverage") is True and isinstance(glob.get("coverageReporters"), list)
-            and "json-summary" in glob["coverageReporters"],
-            "Require --coverage and --coverageReporters=json-summary")
-    for options in (glob, config["configs"][0]):
-        for flag in ("testNamePattern", "testPathPattern", "testPathPatterns", "runTestsByPath",
-                     "findRelatedTests", "listTests", "filter", "onlyChanged", "onlyFailures",
-                     "changedSince", "changedFilesWithAncestor", "lastCommit", "shard", "watch", "watchAll"):
-            require(not options.get(flag), "Partial coverage selector: " + flag)
-    threshold = glob.get("coverageThreshold")
-    if threshold is None:
-        threshold = {}
-    require(isinstance(threshold, dict) and set(threshold) <= {"global"},
-            "Scoped thresholds require a separate check")
-    current = limits(threshold.get("global", {}), True)
-    require(goals or baseline, "Discussion only. Define a reviewed coverage target or threshold")
+def measurements(summary, expected, root, inventory):
+    """Always validate the counters, even if a policy has no thresholds yet."""
     totals = summary["total"]
     files = set(summary) - {"total"}
     require(files, "Missing per-file coverage")
     observed = set()
     for name in files:
-        path = local(Path(name))
+        path = Path(name)
         rel = path.relative_to(root).as_posix()
-        require(path.as_posix() == name and rel in inventory and rel not in observed
-                and not rel.startswith("openspec/") and path.name not in ("package.json", "package-lock.json")
-                and not re.search(r"\.(?:test|spec)\.[mc]?[jt]sx?$", rel, re.I)
-                and "__tests__" not in path.parts, "Foreign or non-source coverage input")
+        require(path.as_posix() == name and rel in inventory and rel not in observed and ".." not in path.parts,
+                "Foreign or non-source coverage input")
+        local(path)
         observed.add(rel)
-    require(observed == set(expected), "Measured files differ from reviewed coverage scope")
-    for literal in glob.get("collectCoverageFrom") or []:
-        if not any(char in literal for char in "!*?{}[]()"):
-            rel = Path(literal.replace("<rootDir>", str(root)))
-            require((rel.relative_to(root) if rel.is_absolute() else rel).as_posix() in observed,
-                    "Explicit Jest coverage target is missing")
-    rows = []
+    expected = set(expected)
+    product = {str(root / name) for name in observed & expected}
+    data = dict(missing=sorted(expected-observed), extra=sorted(observed-expected),
+                measured=len(product), expected=len(expected), jest={}, product={}, gaps={})
     for key in KEYS:
         total, covered = 0, 0
         for name in files:
@@ -131,6 +109,52 @@ def compare(policy, config, summary, root, inventory):
         measured = (10000 * covered // total) / 100 if total else 100
         pct = raw["pct"]
         require(type(pct) in (float, int) and pct == measured, "Inconsistent displayed percentage")
+        data["jest"][key] = dict(total=total, covered=covered, pct=measured if total else None)
+        n = sum(summary[p][key]["total"] for p in product)
+        hit = sum(summary[p][key]["covered"] for p in product)
+        data["product"][key] = dict(total=n, covered=hit, pct=(10000*hit//n)/100 if n else None)
+        data["gaps"][key] = sorted(Path(p).relative_to(root).as_posix() for p in product
+                                    if summary[p][key]["covered"] < summary[p][key]["total"])
+    return data
+
+
+def compare(policy, config, summary, root, inventory, *, facts=None, measure_only=False):
+    expected, goals, baseline = scope_targets(policy, root)
+    glob = config["globalConfig"]
+    require(glob["rootDir"] == str(root) and len(config["configs"]) == 1
+            and config["configs"][0]["rootDir"] == str(root), "Wrong Jest root or multiple projects")
+    require(glob.get("collectCoverage") is True and isinstance(glob.get("coverageReporters"), list)
+            and "json-summary" in glob["coverageReporters"],
+            "Require --coverage and --coverageReporters=json-summary")
+    for options in (glob, config["configs"][0]):
+        for flag in ("testNamePattern", "testPathPattern", "testPathPatterns", "runTestsByPath",
+                     "findRelatedTests", "listTests", "filter", "onlyChanged", "onlyFailures",
+                     "changedSince", "changedFilesWithAncestor", "lastCommit", "shard", "watch", "watchAll"):
+            require(not options.get(flag), "Partial coverage selector: " + flag)
+    threshold = glob.get("coverageThreshold")
+    if threshold is None:
+        threshold = {}
+    require(isinstance(threshold, dict) and set(threshold) <= {"global"},
+            "Scoped thresholds require a separate check")
+    current = limits(threshold.get("global", {}), True)
+    observed = {Path(p).relative_to(root).as_posix() for p in summary if p != "total"}
+    info = measurements(summary, expected, root, inventory)
+    if facts is not None:
+        facts.update(info)
+    if measure_only:
+        return []
+    require(goals or baseline, "Discussion only. Define a reviewed coverage target or threshold")
+    require(observed == set(expected), "Measured files differ from reviewed coverage scope. Missing " +
+            str(info["missing"]) + ", extra " + str(info["extra"]))
+    for literal in glob.get("collectCoverageFrom") or []:
+        if not any(char in literal for char in "!*?{}[]()"):
+            rel = Path(literal.replace("<rootDir>", str(root)))
+            require((rel.relative_to(root) if rel.is_absolute() else rel).as_posix() in observed,
+                    "Explicit Jest coverage target is missing")
+    rows = []
+    for key in KEYS:
+        value = info["jest"][key]
+        total, covered, measured = value["total"], value["covered"], value["pct"]
         goal, old, active = goals.get(key), baseline.get(key), current.get(key)
         issues = []
         if old is not None and (active is None or (old < 0) != (active < 0) or active < old):
@@ -193,7 +217,7 @@ def check_run(data, expected, code_time, end_time, *, reduced=False):
     return actual
 
 
-def evaluate(state, inventory, code_time, suites=None, *, details=None, observations=None):
+def evaluate(state, inventory, code_time, suites=None, *, details=None, observations=None, measure_only=False):
     root, task = Path(state["module"]), Path(state["task"])
     design = local(Path(state["directory"]) / "design.md")
     # compare() validates each target once against the actual files.
@@ -206,7 +230,7 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
     if suites is not None:
         require(set(suites) == {"unit", "integration"} and all(suites.values())
                 and not set(suites["unit"]).intersection(suites["integration"]), "Expect two disjoint Jest suites")
-    artifacts, rows, selectors = {}, [], []
+    artifacts, rows, selectors, issues = {}, [], [], []
     for scope in sorted(policy):
         values = []
         files = ["config.json", "coverage-summary.json"]
@@ -244,10 +268,18 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
             check_run(values[2], expected, code_time,
                       min(observed_at["coverage-summary.json"], observed_at["run.json"]),
                       reduced=values[0].get("version") == "27.5.1")
-        for row in compare(policy[scope], values[0], values[1], root, inventory):
-            rows.append(dict(row, scope=scope))
+        measurement = {}
+        try:
+            for row in compare(policy[scope], values[0], values[1], root, inventory,
+                               facts=measurement, measure_only=measure_only):
+                rows.append(dict(row, scope=scope))
+        except ValueError as error:
+            if details is None or not measurement or measure_only:
+                raise
+            # Keep valid counters for every scope even if comparison is blocked.
+            issues.append(scope + ": " + str(error))
         if details is not None:
-            details[scope] = dict(
+            details[scope] = dict(measurements=measurement,
                 read_json_seconds=round(loaded - started, 6),
                 validation_seconds=round(time.monotonic() - loaded, 6),
                 files={Path(p).relative_to(root).as_posix():
@@ -255,6 +287,9 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
                        for p, v in values[1].items() if p != "total"})
     if "unit" in policy:
         require(selectors[0] != selectors[1], "Both levels select the same test suite")
+    require(not issues, " | ".join(issues))
+    if measure_only:
+        return dict(status="measured", artifacts=artifacts)
     binding = [state["module"], state["change"], inventory, artifacts]
     stamp = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
     return dict(status="limited" if any(r["issues"] for r in rows) else "ok",
@@ -520,7 +555,12 @@ if __name__ == "__main__":
                 if combined:
                     suites, count, show_hash = scenario_suites(state, args, handoff, code_time)
                 details = {}
-                result = evaluate(state, inventory, code_time, suites, details=details)
+                try:
+                    result = evaluate(state, inventory, code_time, suites, details=details)
+                except ValueError:
+                    if details:
+                        print(json.dumps(dict(status="unverified", details=details), ensure_ascii=False))
+                    raise
                 result["details"] = details
                 if combined:
                     result["scenarios"] = dict(status="ok", count=count)

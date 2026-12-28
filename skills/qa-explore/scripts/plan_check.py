@@ -136,6 +136,10 @@ def task_fingerprints(body, change, specs, confirmations):
                 if facts:
                     break
             links = re.findall(r"\b(?:OLD|OQ)-\d+\b|`[^`]+`", row[key.end():])
+            # A different fault, property, variant list or deferral changes the approved task.
+            for field in ("qa-target:", "qa-defer:"):
+                if field in row[key.end():]:
+                    links.append(field + row[key.end():].partition(field)[2].strip())
             contracts[label] = task_hash([heading, key[0], links, facts])
             # Only the two documented provisional prefixes may disappear on a confirmed OQ.
             if len(facts) == 1 and facts[0][0] in ("ADDED", "MODIFIED"):
