@@ -33,23 +33,29 @@ def begin_clock(lines):
     return {}
 
 
-def delivery_clock(clock, begin, prior=None):
-    """A resumed or older client may supply the same start for begin and delivery."""
+def delivery_clock(clock, begin, prior=None, review=None, *, pausing=False):
+    """Derive continuation from records. Missing --resumed must not legitimize an old timer."""
     if clock.get("started") is None:
-        return clock
-    if clock.get("resumed"):
+        return dict(clock, resumed=True) if prior else clock
+    if not pausing or prior:
         boundaries = []
         if prior:
             last = io.file(Path(prior["path"])).read_text(encoding="utf-8").splitlines()[-1]
             if last.startswith(CLOCK):
                 boundaries.append(json.loads(last[len(CLOCK):]).get("ended"))
-        if begin:
+        if review:
+            proof = handoff.helper("test-review/scripts/review_scope.py").receipt(io.file(Path(review["path"])))
+            if proof:
+                boundaries.append(proof.get("ended"))
+        if begin and not pausing:
             folder = io.local(Path(begin["path"]).parent / "stage-times")
             for path in folder.glob("segment-*.json"):
                 segment = io.load(path)
                 if (segment.get("begin") == begin["digest"] and segment.get("stage") == "apply-segment"
                         and path.name == "segment-" + handoff.helper("test-review/scripts/review_scope.py").digest(segment) + ".json"):
                     boundaries.append(segment.get("ended"))
+        if boundaries or prior:
+            clock = dict(clock, resumed=True)
         if any(type(end) is int and clock["started"] < end for end in boundaries):
             # A copied timer cannot tell when work resumed after a review or a pause.
             return dict({k:clock[k] for k in ("kit","schema","resumed","ended") if k in clock},
@@ -202,6 +208,8 @@ def publish(root, change, role, name, clock, paths=None, *, probe=False):
                 diagnostic = {}
                 unchanged = handoff.recheck(state, diagnostic)
                 require(unchanged is True, "Recheck stale review evidence before discussion")
+                require(not diagnostic.get("package_mismatch") and not state["reports"]["tests"].get("package_mismatch"),
+                        "Package mismatch. Compare a fresh copy and obtain a new review before discussion")
                 require(handoff.reviewed_limit(state, diagnostic),
                         "Restore missing or changed Apply evidence before discussion")
             previous = state["reports"].get("verify")
@@ -234,6 +242,8 @@ def publish(root, change, role, name, clock, paths=None, *, probe=False):
                 else:
                     require(not evidence.final_issue(state, body, inventory=snapshot["files"]),
                             "Stale final evidence")
+            if verdict == "discussion":
+                clock = dict(clock, discussion_proof=handoff.discussion_proof(path, body, state["reports"], clock))
             suffix += CLOCK + json.dumps(clock, sort_keys=True) + "\n"
         io.promote(draft, path, body, suffix)
         after = handoff.inspect(root, state["change"])
@@ -278,7 +288,8 @@ def changed_reports(scope, saved, paths, runs, facts, previous):
     return False
 
 
-def deliver(state, key, clock, *, show_ref=None):
+def deliver(state, key, clock, *, show_ref=None, run_inputs=None, bind_copy=None, bind_package=None,
+            diagnose_package=False):
     """Check a draft against the approved start and current tree before giving it a number."""
     root = Path(state["module"])
     runner = handoff.helper("qa-apply/scripts/mutation_runner.py")
@@ -288,7 +299,8 @@ def deliver(state, key, clock, *, show_ref=None):
         current = runner.check_route(root, state["change"], capture_files=files)
         handoff.expect(current, "begin", state.get("plan_id"))
         require(current["reports"]["begin"].get("verified_start"), "Review the plan and record a verified start first")
-        require(current["delivery"]["key"] == key, "Apply changed before submission")
+        require(current["delivery"]["key"] == key, "Apply changed before submission. Keep the old draft, "
+                "read the current handoff and prepare only its delivery.draft")
         task = Path(current["task"])
         draft = io.local(Path(current["delivery"]["draft"]))
         require(draft.exists(), "Нет черновика Apply. Сверьте delivery и последнюю сдачу.")
@@ -314,11 +326,25 @@ def deliver(state, key, clock, *, show_ref=None):
         candidate = dict(current, reports=dict(current["reports"], apply=dict(path=str(draft))))
         bindings, runs, suffix = {}, None, ""
         facts = []
-        checked = runner.verified_targets(candidate, files=files, bindings=bindings)
+        delivery = handoff.helper("qa-explore/scripts/delivery.py")
+        require(bind_copy is None or bind_package is None, "Select a single package source")
+        generated = delivery.fields(body, run_inputs, bind_copy if bind_copy is not None else bind_package,
+                                    bind_copy is not None, io)
+        checked = runner.verified_targets(candidate, files=files, bindings=bindings, draft_fields=generated)
         require(bindings.pop("apply_body") == body, "Draft changed during the Apply check")
+        suffix = "".join(line + "\n" for line in generated)
+        submitted = body + "\n" + suffix
         scope = handoff.helper("test-review/scripts/review_scope.py")
-        view = dict(package=handoff.helper("qa-explore/scripts/delivery.py").check(
-            current, body, files, runner, complete=verdict == "done"))
+        view = dict(package=delivery.check(current, submitted, files, runner, complete=verdict == "done"))
+        mismatch = view["package"]["status"] == "mismatch"
+        require(not delivery.snapshot_conflict(current, submitted, view["package"], handoff, io),
+                "Previous Apply snapshot. Keep the original and use a fresh T/tmp folder: " +
+                str(delivery.new_copy(task, key)))
+        require(not diagnose_package or (verdict == "partial" and mismatch),
+                "Package diagnostics require a partial mismatch")
+        require(not mismatch or diagnose_package, "Package mismatch before submission. Keep previous copies. "
+                "Check the final task marks, then compare a fresh copy in " + str(delivery.new_copy(task, key)) +
+                ". " + str(view["package"]))
         if view["package"]["status"] != "unknown":
             bindings["package"] = view["package"]
         parts = {}
@@ -328,21 +354,16 @@ def deliver(state, key, clock, *, show_ref=None):
             except runner.io.RuntimeUnavailable:
                 # A nonstandard manual setup may document a limitation but cannot reach final.
                 parts = {}
-        if scope.declares_runs(verdict, body):
-            paths = scope.run_paths(body)
+        if scope.declares_runs(verdict, submitted):
+            paths = scope.run_paths(submitted)
             runs = scope.checked_runs(task, paths, facts=facts, planned=bindings["planned"],
                                       report_data=(current, files, view),
                                       complete=(current, files, bindings["expected_cases"]) if verdict == "done" else None)
-            if bindings["manual"] and io.local(task / "list-proofs").is_dir():
-                gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
-                pair = [task / name for name in paths["lists"]]
-                selection = gate.lists(root, files, pair, current,
-                                       bindings=dict(bindings, io=runner.io, inputs=scope.inputs_for(task)))
-                require(selection["status"] == "ok", "Check --listTests suite membership")
-                if "proof" in selection:
-                    name, checksum = selection["proof"]
-                    runs[name] = checksum
-                    suffix = "qa-list-proof: " + name + " " + checksum + "\n"
+            proof = scope.checked_lists(current, files, paths, runs, bindings, io, complete=verdict == "done")
+            if proof:
+                name, checksum = proof
+                runs[name] = checksum
+                suffix += "qa-list-proof: " + name + " " + checksum + "\n"
             if show_ref is not None:
                 name = show_ref.partition(":")[2]
                 path = handoff.show_path(current, name)
@@ -353,7 +374,7 @@ def deliver(state, key, clock, *, show_ref=None):
                         "OpenSpec result or module changed since coverage check")
                 suffix += "qa-show: " + checksum + ":" + name + "\n"
         evidence = handoff.helper("qa-explore/scripts/evidence.py")
-        index = evidence.capture(task, bindings, runs, body, facts, checked, view, scope, io)
+        index = evidence.capture(task, bindings, runs, submitted, facts, checked, view, scope, io)
         if "apply" in current["current"]:
             review = current["reports"].get("tests", {})
             saved = scope.receipt(Path(review["path"])) if "tests" in current["current"] else None
@@ -382,8 +403,12 @@ def deliver(state, key, clock, *, show_ref=None):
         latest = handoff.inspect(root, current["change"], refresh=False)
         require(latest.get("delivery", {}).get("key") == key and not runner.unfinished(task),
                 "Stale Apply or active mutation")
+        if "package" in bindings:
+            require(delivery.package(current, submitted, files, runner) == bindings["package"],
+                    "Package changed during submission. Keep the draft and check a new copy")
         path = Path(latest["next"]["apply"])
-        clock = delivery_clock(clock, current["reports"]["begin"], current["reports"].get("apply"))
+        clock = delivery_clock(clock, current["reports"]["begin"], current["reports"].get("apply"),
+                               current["reports"].get("tests"))
         start = begin_clock(io.file(Path(current["reports"]["begin"]["path"])).read_text(encoding="utf-8").splitlines())
         if start.get("environment"):
             clock = dict(clock, environment_changes=[k for k, v in index["environment"].items()
@@ -404,6 +429,7 @@ def deliver(state, key, clock, *, show_ref=None):
                     environment_changes=clock.get("environment_changes"),
                     checkpoint=handoff.checkpoint(after, "apply", clock, view=view),
                     current=after["current"], route=after["route"], mutations=checked,
+                    generated_fields=generated, timing_warning=clock.get("reused_start", False),
                     observations=view, layout_warnings=placement_warnings if verdict == "done" else [])
 
 
@@ -625,6 +651,16 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
         output = io.local(task / ("jest-audit-" + save.split("-")[0] + ".md"))
         status = dict(report=str(output), verify=save, current=state["current"],
                       review_mode=state["review_mode"], route=state["route"])
+    active_mutation = handoff.helper("qa-apply/scripts/mutation_runner.py").unfinished(task)
+    now_diagnostic = {}
+    rechecked = False if active_mutation else handoff.recheck(state, now_diagnostic)
+    current_route = handoff.resolved(state, rechecked, now_diagnostic, active_mutation)
+    cr = handoff.cr_decision(state, rechecked, now_diagnostic, active_mutation)
+    notice = handoff.cr_message(cr, state["questions"]["open"])
+    if save:
+        status.update(route=current_route, cr=cr, cr_message=notice)
+        if cr == "unconfirmed" and "verify" in status["current"]:
+            status["current"] = [s for s in status["current"] if s != "verify"]
         if output.exists():
             io.file(output)
             return dict(status, created=False)
@@ -739,10 +775,6 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
             reviews.append(interval[0])
         if role == "apply" and facts.get("overlap"):
             overlaps.append(f"{seq:04d}")
-    active_mutation = handoff.helper("qa-apply/scripts/mutation_runner.py").unfinished(task)
-    now_diagnostic = {}
-    rechecked = False if active_mutation else handoff.recheck(state, now_diagnostic)
-    current_route = handoff.resolved(state, rechecked, now_diagnostic, active_mutation)
     lines[2] = f"Следующий шаг - {current_route['action']}. {current_route['reason']}"
     if active_mutation:
         now_diagnostic["failed"] = "mutations"
@@ -754,6 +786,9 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
                    repeat=repeated, missed=missed, reviewed_sets=len(run_sets),
                    coverage_reports=len(coverage_runs), unreadable=len(errors))
     delivery = handoff.helper("qa-explore/scripts/delivery.py")
+    summary["current"]["cr"] = cr
+    summary["current"]["previous_drafts"] = len(
+        handoff.drafts(task, state.get("delivery", {}).get("key"))["previous"])
     view = (active_proofs.get("tests") or {}).get("observations", {}) if rechecked is True else {}
     summary["observations"] = delivery.compact(view)
     if portable:
@@ -761,16 +796,21 @@ def audit(state, save=None, clock=None, *, published=False, portable=False):
         summary["storage"] = report.storage(task)
         summary["unreadable"] = len(errors)
         return summary
-    lines[row_index:] = [line for e, line in sorted(zip(events, lines[row_index:]),
-                        key=lambda pair: (pair[0]["start"] is None, pair[0]["start"]))]
-    lines[2:2] = report.readable(summary, state) + delivery.render(view)
+    def order(pair):
+        event = pair[0]
+        stamp = event["start"] if event["start"] is not None else event["finish"]
+        return stamp is None, stamp
+    lines[row_index:] = [line for e, line in sorted(zip(events, lines[row_index:]), key=order)]
+    lines[2:2] = [notice, ""] + report.readable(summary, state) + delivery.render(view) + [""]
     for gap in summary["time"]["gaps"]:
         def boundary(e):
             return e["stage"] + (" #" + str(e["number"]) if e["number"] else "") if e else "?"
         lines.append(f"- Вне интервалов. {boundary(gap['left'])} → {boundary(gap['right'])}, {gap['seconds']} с.")
     known = [n for n in reviews if number(n)]
     measured = [(wait, work) for _, wait, work in intervals if work is not None]
-    separate = bool(measured) and not summary["time"]["overlaps"]
+    separate = bool(measured) and not summary["time"]["overlaps"] and not summary["time"]["invalid_resume"]
+    if summary["time"]["invalid_resume"]:
+        lines += ["Ненадёжное начало продолжения Apply. Суммы работы и ожидания неизвестны."]
     if summary["time"]["overlaps"]:
         lines += ["Интервалы пересекаются. Суммы работы и ожидания неизвестны, "
                   "общая длительность учитывает пересечение один раз."]
@@ -847,7 +887,8 @@ def pause(root, change, clock):
         start = state["reports"]["begin"]
         require(start.get("verified_start") and clock["started"] is not None,
                 "Use the measured start of this Apply segment")
-        data = delivery_clock(clock, start)
+        data = delivery_clock(clock, start, state["reports"].get("apply"),
+                              state["reports"].get("tests"), pausing=True)
         require(data.get("seconds") is not None and not data.get("overlap"), "Invalid segment boundaries")
         folder = io.local(Path(state["task"]) / "stage-times")
         folder.mkdir(exist_ok=True, mode=0o700)
@@ -877,6 +918,12 @@ def main():
     parser.add_argument("--explore-started", type=int)
     parser.add_argument("--explore-ended", type=int)
     parser.add_argument("--resumed", action="store_true")
+    parser.add_argument("--run-inputs", nargs=5, metavar=("INT","UNIT","INT_LIST","UNIT_LIST","RUN"),
+                        help="Bind selected reports, lists and coverage folder relative to T on --deliver")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--bind-copy", metavar="tmp/NAME")
+    source.add_argument("--bind-package", metavar="tmp/NAME")
+    parser.add_argument("--diagnose-package", action="store_true", help="Explicit partial mismatch only")
     parser.add_argument("--phases", help="JSON of measured disjoint Apply intervals in seconds")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", choices=("propose", "update"))
@@ -891,6 +938,9 @@ def main():
     mode.add_argument("--summary", action="store_true", help="Only local counters, no raw evidence or paths")
     args = parser.parse_args()
     require(not args.copy or args.package_check, "--copy requires --package-check")
+    require(args.deliver or not (args.run_inputs or args.bind_copy is not None or
+                                 args.bind_package is not None or args.diagnose_package),
+            "Delivery inputs require --deliver")
     require(not args.probe or args.begin, "--probe requires --begin")
     require(args.show_ref is None or args.deliver, "--show-ref requires --deliver")
     clock = dict(timing(args.started, args.wait), kit=handoff.KIT_VERSION, schema=handoff.RECEIPT_VERSION)
@@ -923,21 +973,29 @@ def main():
         files = {}
         state = handoff.inspect(root, args.change, capture_files=files)
         require("begin" in state.get("current", ()), "Check a confirmed active Apply first")
-        ref = dict(kind="copy" if args.copy else "package", root=args.package_check)
-        body = "qa-package: " + json.dumps(ref, ensure_ascii=False)
-        result = handoff.helper("qa-explore/scripts/delivery.py").package(
-            state, body, files, handoff.helper("qa-apply/scripts/mutation_runner.py"))
+        delivery = handoff.helper("qa-explore/scripts/delivery.py")
+        body = delivery.reference(args.package_check, args.copy)
+        result = delivery.package(state, body, files, handoff.helper("qa-apply/scripts/mutation_runner.py"))
+        conflict = delivery.snapshot_conflict(state, body, result, handoff, io)
+        result["previous_snapshot_conflict"] = conflict
         result["reference"] = body
+        if result["status"] != "mismatch" and not conflict:
+            result["bind_args"] = ["--bind-copy" if args.copy else "--bind-package", args.package_check]
+        else:
+            result["copy_destination"] = delivery.new_copy(Path(state["task"]), state["delivery"]["key"])
+            result["next_action"] = "Compare a fresh separate copy after all changes including tasks.md"
         result["requires_package"] = result["required"] and result["status"] != "verified"
-        result["delivery_limit"] = ("fix" if result["status"] == "mismatch" else
+        result["delivery_limit"] = ("fix" if conflict or result["status"] == "mismatch" else
                                     "partial" if result["requires_package"] else "check-other-conditions")
         result["lockfiles"] = [f for f in ("package-lock.json", "npm-shrinkwrap.json") if f in files]
         print(json.dumps(result, ensure_ascii=False))
-        return int(result["status"] == "mismatch")
+        return int(result["delivery_limit"] == "fix")
     elif args.pause:
         result = pause(root, args.change, clock)
     elif args.deliver:
-        result = deliver(dict(module=str(root), change=args.change), args.deliver, clock, show_ref=args.show_ref)
+        result = deliver(dict(module=str(root), change=args.change), args.deliver, clock, show_ref=args.show_ref,
+                         run_inputs=args.run_inputs, bind_copy=args.bind_copy, bind_package=args.bind_package,
+                         diagnose_package=args.diagnose_package)
     elif args.plan:
         snapshot, timeline = {}, {}
         state = handoff.inspect(root, args.change, capture_snapshot=snapshot, history=timeline)

@@ -329,6 +329,10 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
             issues.append(scope + ": " + str(error))
         if details is not None:
             measurement["map_status"] = "matched" if mapped else "unavailable"
+            measurement["thresholds"] = bool(policy[scope]["goals"] or policy[scope]["baseline"])
+            measurement["jest_thresholds"] = sorted((values[0]["globalConfig"].get("coverageThreshold")
+                                                     or {}).get("global", {}))
+            measurement["violations"] = [r["metric"] for r in rows if r["scope"] == scope and r["issues"]]
             details[scope] = dict(measurements=measurement,
                 read_json_seconds=round(loaded - started, 6),
                 validation_seconds=round(time.monotonic() - loaded, 6),
@@ -637,6 +641,10 @@ if __name__ == "__main__":
                                       coverage_lists=args.coverage_lists, require_run=True)
                     if args.measure_only:
                         result["maximum"] = "partial"
+                        result["next"] = ("Bind both Jest JSON reports, INT and UNIT lists and this coverage "
+                                          "folder with --deliver KEY --run-inputs INT UNIT INT_LIST UNIT_LIST RUN")
+                    if args.configs_only and result.get("without_thresholds"):
+                        result["next"] = "Use --measure-only after coverage for partial. Do not invent goals."
                 except ValueError:
                     if details:
                         print(json.dumps(dict(status="unverified", details=details), ensure_ascii=False))

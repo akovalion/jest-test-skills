@@ -35,6 +35,7 @@ def run_evidence(task, *, refresh=False):
     root = task.parents[2] / task.parent.name
     unit = "add.test.js" if (root / "add.test.js").exists() else "price.test.js"
     suites = {"unit": str(root / unit), "int": str(root / "flow.test.js")}
+    helpers = sorted(str(p) for p in root.glob("case*.test.js"))
     planned = runner.task_map(root / "openspec/changes" / task.name / "tasks.md")
     started = time.time_ns() // 1000000
     source = root / ("add.js" if unit == "add.test.js" else "price.js")
@@ -55,9 +56,15 @@ def run_evidence(task, *, refresh=False):
                 value = {"total":metrics, str(source):metrics}
             if path.name in paths["lists"]:
                 value = [suites[path.stem.split("-")[0]]]
+                if path.name == "unit-list.json":
+                    value.extend(helpers)
             elif path.name in ("unit.json", "integration.json", "run.json"):
                 labels = ("int", "unit") if path.stem == "run" else ("int" if path.stem == "integration" else "unit",)
                 rows = [suite(level) for level in labels]
+                if "unit" in labels:
+                    case = dict(title="value", fullName="value", ancestorTitles=[], status="passed",
+                                failing=False, invocations=1, numPassingAsserts=1)
+                    rows.extend(dict(name=name, status="passed", assertionResults=[case]) for name in helpers)
                 tests = sum(len(row["assertionResults"]) for row in rows)
                 value = dict(success=True, wasInterrupted=False, startTime=started, testResults=rows,
                              numPassedTests=tests, numTotalTests=tests,
@@ -117,6 +124,7 @@ class ProofTests(unittest.TestCase):
         self.addCleanup(self.b.doCleanups)
         self.root = self.b.root
         self.spec, _ = self.b.setup_jobs()
+        (self.root/"flow.test.js").write_text("test('int', () => expect(add(1)).toBe(2))")
         self.spec.update(adapter="native")
         self.b.patch(mock.patch.dict(os.environ, QA_WORK_ROOT=str(self.b.home / "work")))
         self.d = self.root / "openspec/changes/check"

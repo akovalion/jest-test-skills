@@ -108,14 +108,16 @@ def current(state, proofs, io, rechecked=None, active_mutation=False):
     failure = diagnostic.get("failed")
     counts = proof.get("suite_counts") or {}
     categories = [p.get("categories") or {} for p in proofs.values()]
-    pending = bool(state["questions"].get("pending") or state["questions"].get("issues"))
+    pending = bool(state["questions"].get("pending") or state["questions"].get("issues")
+                   or state["questions"].get("incoming_answer") or state.get("needs_update"))
     route = state["route"]["action"]
     safe = route if route in ("qa-update", "qa-apply", "qa-verify", "review-tests", "review-plan",
                               "collect-evidence", "team-decision", "inspect-findings", "check-apply",
                               "complete", "inspect-verify", "recover-mutation") else None
-    confirmed = bool(rechecked and not pending and status("tests") == "ok" and proof.get("verified") and not proof.get("open")
-                     and status("apply") and proof.get("delivery")
-                     and proof["delivery"] == state["reports"]["apply"].get("digest")
+    bound = bool(rechecked and not pending and not active_mutation and status("tests")
+                 and proof.get("verified") and status("apply") and proof.get("delivery")
+                 and proof["delivery"] == state["reports"]["apply"].get("digest"))
+    confirmed = bool(bound and status("tests") == "ok" and not proof.get("open")
                      and isinstance((proof.get("mutations") or {}).get("targets"), list))
     mutation = proof.get("mutations") or {}
     ticks = None
@@ -127,11 +129,14 @@ def current(state, proofs, io, rechecked=None, active_mutation=False):
                 route=safe, pending=pending, active_mutation=active_mutation,
                 plan=status("plan"), apply=status("apply"), tests=status("tests"),
                 open_questions=len(state["questions"]["open"]), tasks=ticks,
+                mutations_reviewed=confirmed, runs_bound=bool(bound and proof.get("runs")),
+                full_acceptance=bool(confirmed and proof.get("runs") and status("apply") == "done"
+                                     and status("verify") == "final"),
                 review_evidence=bool(confirmed and proof.get("runs")) if status("tests") and proof else None,
                 open_findings={key: sum(len(group.get(key, [])) for group in categories) for key in
                                ("plan_fixes", "test_fixes", "evidence", "team_decision", "unclassified")},
                 suites={k: counts[k] for k in ("unit", "integration")
-                        if confirmed and type(counts.get(k)) is int and counts[k] >= 0},
+                        if bound and proof.get("runs") and type(counts.get(k)) is int and counts[k] >= 0},
                 reviewed_targets=len(mutation["targets"]) if confirmed else None,
                 reviewed_scenarios=len(mutation.get("scenarios", mutation["targets"])) if confirmed else None,
                 reviewed_individual=len(mutation.get("manual", [])) if confirmed else None,
@@ -190,6 +195,10 @@ def snapshot(state, role, number, metrics, io, *, proof=None, observations=None)
         summary.update(findings=now["open_findings"], failed=now["failed"], components=now["components"],
                        pending_checks=now["pending_checks"], integrity=now["integrity"], environment=now["environment"],
                        evidence_verified=proof.get("verified") is True if role == "tests" else None)
+        if role == "tests":
+            summary["runs_bound"] = bool(proof.get("verified") and proof.get("runs"))
+            summary["mutations_reviewed"] = bool(proof.get("verified") and proof.get("mutations")
+                                                  and data["result"] == "ok")
     if observations:
         summary["observations"] = observations
     return summary
@@ -213,6 +222,11 @@ def readable(summary, state):
                  for key in state["current"] if key != "verify" or verdict) or "нет"),
              "- История. Снимки before, review-sources, журнал и первичные JSON нужны для сверки и возврата. "
              "Временные материалы в tmp не удалять автоматически."]
+    lines.append("- Приёмка мутаций по ревью " + ("подтверждена" if now["mutations_reviewed"] else "не подтверждена") +
+                 ". Привязка двух прогонов и замера к проверенной версии " +
+                 ("подтверждена." if now["runs_bound"] else "не подтверждена."))
+    if now.get("previous_drafts"):
+        lines.append(f"- Прежних черновиков Apply {now['previous_drafts']}. Сверяйте текущий delivery.draft.")
     if now["active_mutation"]:
         lines.append("- Приоритет. Восстановить исходник по журналу до продолжения.")
     elif now["tests"] == "ok" and not now["review_evidence"]:

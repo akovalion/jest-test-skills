@@ -45,6 +45,47 @@ def assertion_context(lines, line):
     return '\n'.join(lines[start:line])
 
 
+def assertion_index(raw):
+    """Advisory index only. Preserve physical rows, ignore quoted strings and comments."""
+    text = raw.decode("utf-8")
+    quoted = r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|/\*.*?\*/|//[^\n]*"""
+    clean = re.sub(quoted, lambda m: " " + "\n" * m[0].count("\n"), text, flags=re.S)
+    first, count, result = None, 0, {}
+    for number, line in enumerate(clean.splitlines(), 1):
+        for token in re.finditer(r"(?<![\w$.])(it|test|describe|beforeEach|afterEach|beforeAll|afterAll)\s*[.(]|"
+                                 r"\bexpect\s*\(|\.\s*(to\w+)\s*\(", line):
+            if token[1]:
+                first, count = None, 0
+            elif token[2]:
+                result[number, token[2]] = (first, count)
+            else:
+                first, count = first or number, count + 1
+    return result
+
+
+def coordinate_warning(index, label, file, line, matcher):
+    found = index.get((line, matcher))
+    if found and found[1] == 1:
+        return None
+    return dict(task=label, file=file, line=line, matcher=matcher,
+                first_expect=found[0] if found else None,
+                reason="multiple-assertions" if found and found[1] > 1 else "check-coordinate")
+
+
+def failure_site(message, file, matcher):
+    """Only trust the first frame in the exact test file, after a known Jest expect wrapper."""
+    frames = [s.strip() for s in message.splitlines() if s.strip().startswith("at ")]
+    if not frames:
+        return None
+    if len(frames) > 1 and isinstance(matcher, str) and re.fullmatch(
+            r"at (?:Object\.)?" + re.escape(matcher) +
+            r" \((?:[^()\n]+/)?node_modules/expect/build/index\.js:[1-9]\d*:[1-9]\d*\)", frames[0]):
+        frames = frames[1:]
+    needle = re.escape(str(file.resolve())) + r":([1-9]\d*):[1-9]\d*\)?$"
+    site = re.search(r"(?:^|[ (])" + needle, frames[0])
+    return int(site[1]) if site else None
+
+
 def batch_description(matcher):
     if matcher in DETAILS:
         return 'batch-detail', 'Требуются точный заголовок Jest, различие значений и строка'
@@ -190,11 +231,15 @@ def check_stage(data, file, targets, red, strict=True, *, individual=False):
                 'Нет однозначной причины падения. Проверь вручную')
         result = details[0].get('matcherResult') or {}
         matcher = result.get('name')
+        location_note = ""
         # Jest 27/30 can omit the name of a spy matcher. A generic assertion or stack
         # alone is never sufficient. Keep the pass flag and exact source frame checks.
         if strict:
             wanted = expected[name]['matcher']
             message = messages[0].removeprefix('Error: ')
+            actual_line = failure_site(messages[0], file, matcher or wanted)
+            location_note = (f" План {expected[name]['line']}, первая строка падения "
+                             f"{actual_line if actual_line else 'не подтверждена'}.")
             if wanted == 'toHaveBeenCalledTimes':
                 counts = re.match(
                     r'expect\((?:jest\.fn\(\)|[^()\r\n]+)\)\.toHaveBeenCalledTimes\(expected\)\r?\n\r?\n'
@@ -202,27 +247,20 @@ def check_stage(data, file, targets, red, strict=True, *, individual=False):
                     message)
                 require(matcher in (None, wanted) and counts and counts[1] != counts[2] and
                         ('message' not in result or result['message'] == counts[0]),
-                        'Нет однозначного расхождения числа вызовов')
+                        'Нет однозначного расхождения числа вызовов' + location_note)
                 matcher = wanted
             elif wanted in DETAILS:
                 require(matcher in (None, wanted) and exact_detail(wanted, message, result, individual=individual),
-                        'Для этого формата нет точного доказательства. Сверь отчёт индивидуально')
+                        'Для этого формата нет точного доказательства. Сверь отчёт индивидуально' + location_note)
                 matcher = wanted
             elif not matcher and individual and re.match(r'expect\([^\n]*?\)\.' + re.escape(wanted) + r'\(', message):
                 matcher = wanted
-        require(matcher and result.get('pass') is False, 'Не подтверждено падение ожидания Jest')
+        require(matcher and result.get('pass') is False, 'Не подтверждено падение ожидания Jest.' + location_note)
         if strict:
             target = expected[name]
-            require(matcher == target['matcher'], 'Упал другой matcher')
-            frames = [s.strip() for s in messages[0].splitlines() if s.strip().startswith('at ')]
-            # Jest 30 async assertions can prepend exactly one internal expect frame.
-            if len(frames) > 1 and re.fullmatch(
-                    r'at (?:Object\.)?' + re.escape(matcher) +
-                    r' \((?:[^()\n]+/)?node_modules/expect/build/index\.js:[1-9]\d*:[1-9]\d*\)', frames[0]):
-                frames = frames[1:]
-            frame = frames[0] if frames else ''
-            needle = re.escape(str(file.resolve())) + ':' + str(target['line']) + r':[1-9]\d*\)?$'
-            require(re.search(r'(?:^|[ (])' + needle, frame), 'Упал другой expect или нет точной строки')
+            require(matcher == target['matcher'], 'Упал другой matcher.' + location_note)
+            require(type(target['line']) is int and actual_line == target['line'],
+                    'Упал другой expect или нет точной строки.' + location_note)
         matched[name] = matcher
     require(set(matched) == set(expected), 'Нужен ровно один результат на каждый fullName')
     return matched

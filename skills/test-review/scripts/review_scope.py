@@ -152,7 +152,7 @@ def run_paths(body):
     require(isinstance(paths, dict) and set(paths) == {"unit", "integration", "lists", "coverage_dir"}
             and isinstance(paths["lists"], list) and len(paths["lists"]) == 2, "Check qa-runs format")
     names = [paths["unit"], paths["integration"], *paths["lists"], paths["coverage_dir"]]
-    require(all(isinstance(n, str) and n not in ("", ".") and not Path(n).is_absolute()
+    require(all(isinstance(n, str) and n.isprintable() and n not in ("", ".") and not Path(n).is_absolute()
                 and ".." not in Path(n).parts and Path(n).as_posix() == n for n in names)
             and len(set(names)) == len(names), "Use distinct relative paths under T in qa-runs")
     return paths
@@ -184,6 +184,23 @@ def check_submission(state, bindings, mutations, runs, runner, *, final=False):
             raise runner.io.RuntimeUnavailable("unknown")
     require(saved == submission(state, mutations, runs, bindings, parts),
             "Evidence changed since Apply. Check the original reports and mutation phases.")
+
+
+def checked_lists(state, files, paths, runs, bindings, io, *, complete):
+    """Compare the exact pair with the local inventory, including manual restore evidence."""
+    task = Path(state["task"])
+    gate = handoff.helper("unit-tests/scripts/coverage_gate.py")
+    pair = [task / name for name in paths["lists"]]
+    list_hashes = {}
+    restored = bindings["manual"] and io.local(task / "list-proofs").is_dir()
+    selection = gate.lists(Path(state["module"]), files, pair, state, list_hashes=list_hashes,
+                           partial=not complete and not restored,
+                           bindings=(dict(bindings, io=io, inputs=inputs_for(task)) if restored else None))
+    require(selection["status"] == "ok", "Check --listTests suite membership. Missing " +
+            str(selection["omitted"]))
+    require(all(runs[name] == checksum for name, checksum in list_hashes.items()),
+            "Jest lists changed during submission or review")
+    return selection.get("proof")
 
 
 def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=None, complete=None, report_data=None):
@@ -574,10 +591,13 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
                 check_submission(state, bindings, mutations, runs, runner)
                 if mutations.get("properties"):
                     property_checks = reviewer.prepare(state, bindings["review_rows"], observations, runner, files)
-                if runs and any(line.startswith("qa-list-proof:") for line in body.splitlines()):
-                    current_proof = gate._restored_lists(state, pair, {}, dict(
-                        bindings, io=runner.io, inputs=inputs_for(task)))
-                    require(current_proof == (name, checksum), "Check the --listTests binding from Apply")
+                if runs:
+                    progress["stage"] = "lists"
+                    current_proof = checked_lists(state, files, paths, runs, bindings, runner.io,
+                                                  complete=delivery["result"] == "done")
+                    declared = [line for line in body.splitlines() if line.startswith("qa-list-proof:")]
+                    expected = ["qa-list-proof: " + " ".join(current_proof)] if current_proof else []
+                    require(declared == expected, "Check the --listTests binding from Apply")
             progress["stage"] = "mutations"
             evidence_mode = mutations["mode"]
             require(evidence_mode != "none", "Нет отмеченных тестовых задач с доказательствами")

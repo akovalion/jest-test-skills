@@ -86,6 +86,8 @@ def inspect(state, files, handoff, diagnostic):
             state_by_group[group] = ("missing" if None in current.values() else
                                      "changed" if current != rows else "intact")
         if "package" in saved:
+            if index["identity"]["package"] == "mismatch":
+                diagnostic["package_mismatch"] = True
             try:
                 package = handoff.helper("qa-explore/scripts/delivery.py").package(state, body, files, runner)
                 observed["package"] = io.key(package)

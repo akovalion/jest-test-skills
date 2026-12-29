@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 source = Path(__file__).resolve().with_name('plan_check.py')
 _modules = {}
 _self = sys.modules.get(__name__) if __name__ == '__main__' else None
-KIT_VERSION = "2026.12.29.1"
+KIT_VERSION = "2026.12.29.2"
 RECEIPT_VERSION = 4
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')
@@ -136,6 +136,13 @@ def start_proof(path, body, plan_digest, snapshot):
     return fingerprint([path.name, body.rstrip("\n"), plan_digest, pc.digest(local(snapshot))])
 
 
+def discussion_proof(path, body, chain, clock):
+    """Bind the discussion text to the exact independent review and its preceding delivery."""
+    data = [KIT_VERSION, path.name, body.rstrip("\n"), clock,
+            [chain.get(role, {}).get("digest") for role in ROLES[:-1]]]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
 def reports(task, history=None, *, context=None):
     last, chain = 0, {}
     if task.exists():
@@ -162,6 +169,15 @@ def reports(task, history=None, *, context=None):
             if verdict.strip() not in VERDICTS[role] or not details.strip():
                 raise ValueError('Incomplete report: ' + row['path'])
             row.update(result=verdict.strip(), digest=hashlib.sha256(raw).hexdigest())
+            if role == 'verify' and row["result"] == "discussion":
+                note, marker, record = body.rstrip("\n").rpartition("\nqa-time: ")
+                try:
+                    clock = json.loads(record) if marker else {}
+                    token = clock.pop("discussion_proof", None) if isinstance(clock, dict) else None
+                    row["verified_discussion"] = bool(token and
+                        token == discussion_proof(Path(row["path"]), note, chain, clock))
+                except (TypeError, ValueError):
+                    row["verified_discussion"] = False
             if role == 'apply' and context is not None:
                 context['reference'] = show_reference(body)
             if role == 'begin':
@@ -185,6 +201,8 @@ def reports(task, history=None, *, context=None):
                     row["incompatible"] = True
                 if 'categories' in proof:
                     row['categories'] = proof['categories']
+                if role == 'tests' and (proof.get('observations') or {}).get('package', {}).get('status') == 'mismatch':
+                    row['package_mismatch'] = True
                 anchor = proof.get('baseline')
                 if proof.get('mode') == 'focus' and anchor:
                     name = anchor.get('name')
@@ -220,6 +238,8 @@ def recheck(state, diagnostics=None, *, prepared=None, reuse=None):
             Path(state["module"]), state["change"], expect="tests", prepared=prepared)
         if diagnostics is not None:
             diagnostics.update(info.get("diagnostic") or {})
+            if (info.get("observations") or {}).get("package", {}).get("status") == "mismatch":
+                diagnostics["package_mismatch"] = True
         same = (info["mode"] == "existing" and info["report"] == state["reports"]["tests"]["path"]
                 and (info["result"] != "ok" or info.get("evidence_ok") is True))
         if same and reuse is not None and info.get("evidence_ok") and not blocking_fixes(state["reports"]["tests"]):
@@ -233,6 +253,9 @@ def reviewed_limit(state, diagnostic):
     """Only a fresh, explicit limitation can carry a disclosed loss into discussion."""
     damaged = [v for v in diagnostic.get("integrity", {}).values() if v != "intact"]
     tests = state["reports"].get("tests", {})
+    if (tests.get("package_mismatch") or diagnostic.get("package_mismatch")
+            or diagnostic.get("integrity", {}).get("package", "intact") != "intact"):
+        return False
     return not damaged or (tests.get("result") == "limited" and "unavailable" not in damaged
                            and bool(tests.get("categories", {}).get("evidence")))
 
@@ -254,9 +277,37 @@ def resolved(state, unchanged, diagnostic, active=False):
                     ", ".join(sorted(broken)) + ". Не сдавайте прежний Verify.")
     if unchanged is False:
         return dict(action="review-tests", reason="Прежнее заключение неактуально. Сверьте данные в независимом test-review до Verify.")
+    if diagnostic.get("package_mismatch"):
+        return dict(action="collect-evidence", reason="Сверьте новую копию и состав поставки до передачи в CR.")
     if diagnostic.get("failed") == "runtime" and route["action"] == "collect-evidence":
         return dict(action="collect-evidence", reason="Сверьте среду автора и рецензента без Jest. Не повторяйте Apply без новых фактов.")
     return route
+
+
+def cr_decision(state, unchanged, diagnostic, active=False):
+    """Only the live Verify may authorize discussion. A team answer comes after handoff."""
+    reports = state["reports"]
+    q = state["questions"]
+    if "verify" in state["current"] and reports["verify"]["result"] == "blocked" and not active:
+        return "blocked"
+    if (active or unchanged is not True or "verify" not in state["current"] or
+            state.get("needs_update") or q.get("pending") or q.get("issues") or q.get("incoming_answer") or
+            blocking_fixes(reports.get("tests", {})) or not reviewed_limit(state, diagnostic)):
+        return "unconfirmed"
+    verdict = reports["verify"]["result"]
+    return verdict if verdict in ("discussion", "final", "blocked") else "unconfirmed"
+
+
+def cr_message(decision, questions):
+    if decision == "discussion":
+        return ("Можно открыть CR на Хабе для обсуждения. " +
+                ("Передайте в этом CR открытые вопросы из design.md. Ответы нужны после передачи. "
+                 if questions else "") + "Укажите технические ограничения. Архив пока недоступен.")
+    if decision == "final":
+        return "Техническая проверка пройдена. Можно подготовить CR. Для архива нужно отдельное решение."
+    if decision == "blocked":
+        return "Передача в CR заблокирована. Разберите причину Verify."
+    return "Готовность к CR не подтверждена."
 
 
 def route(chain, current, questions, pid):
@@ -307,6 +358,11 @@ def route(chain, current, questions, pid):
     if 'tests' not in current:
         return step('review-tests', 'Есть актуальный Apply. Требуется независимая проверка тестов.')
     tests = chain['tests']
+    if 'verify' in current and verify['result'] == 'blocked' and not blocking_fixes(tests):
+        return step('inspect-verify', 'Передача в CR заблокирована. Сверьте причину Verify.')
+    owner = 'Вопросы передаются владельцу в самом CR на Хабе. После ответов перейдите к qa-update.'
+    if tests.get("package_mismatch") and not blocking_fixes(tests):
+        return step('collect-evidence', 'Состав расходится с модулем. Сверьте новую копию до передачи в CR.')
     if tests['result'] != 'ok':
         groups = tests.get('categories', {})
         if not any(groups.values()) or groups.get('unclassified'):
@@ -316,10 +372,12 @@ def route(chain, current, questions, pid):
         if groups.get('test_fixes'):
             return step('qa-apply', 'Исправить замечания к тестам в согласованном объёме.')
         if groups.get('evidence'):
+            if 'verify' in current and verify['result'] == 'discussion':
+                return step('collect-evidence', 'Ограничения учтены в Verify для обсуждения. Дополните Apply при появлении новых данных.')
             return step('collect-evidence', 'Дополните только недостающие данные после сверки разрешений. Если они недоступны, можно оценить готовность к обсуждению через qa-verify.')
         if 'verify' not in current:
             return step('qa-verify', 'Правок тестов нет. Оценить возможность обсуждения с ограничениями.')
-        return step('team-decision', 'Нужны решения команды. Тесты без новых фактов не переписывать.')
+        return step('team-decision', owner)
     if 'verify' not in current and chain['apply']['result'] == 'partial':
         return step('collect-evidence', 'При наличии новых данных дополните частичную сдачу. Для обсуждения ограничений доступен qa-verify.')
     if 'verify' not in current:
@@ -327,7 +385,7 @@ def route(chain, current, questions, pid):
     if verify['result'] == 'final':
         return step('complete', 'Проверка завершена. Архив только по отдельному запросу.')
     if questions['open'] and verify['result'] == 'discussion':
-        return step('team-decision', 'Собрать ответы на открытые вопросы одним списком.')
+        return step('team-decision', owner)
     if chain['apply']['result'] == 'partial' and verify['result'] == 'discussion':
         return step('collect-evidence', 'При наличии новых доказательств дополнить частичную сдачу. Не повторять принятые проверки без оснований.')
     return step('inspect-verify', 'Разобрать ограничения Verify до следующего этапа.')
@@ -341,6 +399,14 @@ def chat_for(action):
     if action in ("qa-apply", "collect-evidence", "check-apply", "recover-mutation", "qa-verify", "inspect-verify"):
         return "implementation-author"
     return "team"
+
+
+def drafts(task, key=None):
+    names = sorted(p.name for p in task.glob("apply-draft-*.md")
+                   if re.fullmatch(r"apply-draft-[a-f0-9]{16}\.md", p.name)
+                   and not p.is_symlink() and p.is_file())
+    current = "apply-draft-" + key + ".md" if key else None
+    return dict(current=current if current in names else None, previous=[n for n in names if n != current])
 
 
 def delivery_key(state):
@@ -465,8 +531,12 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
                                 or chain['plan']['result'] != 'ok'
                                 or not row.get('verified_start')):
             break
-        if role == 'verify' and row['result'] == 'discussion' and blocking_fixes(chain.get("tests", {})):
-            break
+        if role == 'verify' and row['result'] == 'discussion':
+            if blocking_fixes(chain.get("tests", {})) or chain.get("tests", {}).get("package_mismatch"):
+                break
+            if not row.get("verified_discussion"):
+                base["stale_verdict"] = "discussion"
+                break
         if role == 'verify' and row['result'] == 'final':
             if (base['questions']['block_archive'] or chain['apply']['result'] != 'done'
                     or chain['tests']['result'] != 'ok'):
@@ -501,6 +571,8 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
                  current=current, reports=chain, next=paths, route=route(chain, current, base['questions'], pid))
     if base.get('needs_update'):
         state['route'] = dict(action='qa-update', reason='После начала Apply изменился план. Сверьте diff и сдайте Update со снимком до нового ревью.')
+    elif base.get('stale_verdict') and state["route"]["action"] not in ("qa-update", "qa-apply", "inspect-findings"):
+        state["route"] = dict(action="qa-verify", reason="Сохранённое discussion не подтверждено. Заново сверьте Verify с актуальным ревью.")
     elif (plan.get('plan') == pid and plan.get('result') == 'ok' and not plan.get('confirmed')
           and not base['questions']['pending'] and not base['questions']['issues']):
         state['route'] = dict(action='check-apply' if start or chain.get('apply') else 'review-plan',
@@ -519,6 +591,8 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
         unchanged = False if active else recheck(state, diag, prepared=(state, inventory, history), reuse=reuse)
         state["route"] = resolved(state, unchanged, diag, active)
         if for_chat:
+            state["cr"] = cr_decision(state, unchanged, diag, active)
+            state["cr_message"] = cr_message(state["cr"], state["questions"]["open"])
             state["active_mutation"] = active
             if unchanged is False and "verify" in current and chain["verify"]["result"] == "discussion":
                 state["current"] = [role for role in current if role != "verify"]
@@ -529,10 +603,20 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
             state["lockfiles"] = [f for f in ("package-lock.json", "npm-shrinkwrap.json") if f in inventory]
             state["chat"] = chat_for(state["route"]["action"])
             state["review_status"] = dict(unchanged=unchanged, diagnostic=diag,
-                discussion_allowed=bool(unchanged and not active and reviewed_limit(state, diag) and
+                discussion_allowed=bool(unchanged and not active and not state["questions"].get("incoming_answer")
+                                        and not state.get("needs_update") and state["cr"] != "blocked"
+                                        and reviewed_limit(state, diag) and
                                         not blocking_fixes(chain["tests"])))
     if for_chat:
         state['kit'] = KIT_VERSION
+        key = state.get("delivery", {}).get("key")
+        saved = drafts(task, key)
+        if saved["previous"] or saved["current"]:
+            state["drafts"] = saved
+            state["resume_hint"] = ("Сверьте route и текущий delivery.draft. Не переименовывайте старые "
+                                    "черновики. После сжатия перечитайте файл до правки.")
+        if key and not state["active_mutation"]:
+            state["copy_destination"] = helper("qa-explore/scripts/delivery.py").new_copy(task, key)
         if state.get("version_issue"):
             state["compatibility"] = "Read history only. Use one kit version. Renew " + state["version_issue"] + " review."
         try:

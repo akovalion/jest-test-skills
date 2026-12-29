@@ -53,6 +53,7 @@ def package(state, body, inventory, runner):
     expected.update((policy or {}).get("include", []))
     expected.update(row["file"] for row in rows.values())
     seen, mismatch, extra, forbidden, todo = set(), [], [], [], [base]
+    differing = {}
     while todo:
         for path in todo.pop().iterdir():
             mode = path.lstat().st_mode
@@ -64,15 +65,89 @@ def package(state, body, inventory, runner):
                 todo.append(path)
             elif name not in inventory:
                 extra.append(name)
+                differing[name] = pc.digest(io.file(path))
             else:
                 seen.add(name)
-                if pc.digest(io.file(path)) != inventory[name]:
+                observed = pc.digest(io.file(path))
+                if observed != inventory[name]:
                     mismatch.append(name)
+                    differing[name] = observed
     missing = sorted(expected-seen)
     status = ("mismatch" if missing or extra or mismatch or forbidden else
               "verified" if source["kind"] == "package" else "copy-only")
     return dict(status=status, kind=source["kind"], required=bool(policy), checked=len(seen), missing=missing,
-                extra=sorted(extra), changed=sorted(mismatch), forbidden=sorted(forbidden))
+                extra=sorted(extra), changed=sorted(mismatch), forbidden=sorted(forbidden),
+                **({"mismatch_digest": io.key(differing)} if differing else {}))
+
+
+def reference(root, copy):
+    return "qa-package: " + json.dumps(dict(kind="copy" if copy else "package", root=root))
+
+
+def new_copy(task, key):
+    """Suggest a free destination only. Never copy or replace user files."""
+    tmp = task / "tmp"
+    if tmp.is_symlink() or (tmp.exists() and not tmp.is_dir()):
+        return None
+    for i in range(1, 1001):
+        relative = f"tmp/copy-{key}-{i:02d}"
+        path = task / relative
+        if not path.exists() and not path.is_symlink():
+            return relative
+    return None
+
+
+def snapshot_conflict(state, body, facts, handoff, io):
+    """Only reuse the same immutable input, in the same role and for the same state."""
+    if facts["status"] == "unknown":
+        return False
+    task = Path(state["task"])
+
+    def source(text):
+        for line in text.splitlines():
+            if line.startswith("qa-package:"):
+                return json.loads(line.partition(":")[2], object_pairs_hook=io.unique)
+
+    selected = source(body)
+    for path in task.glob("[0-9]*-apply-*.md"):
+        match = handoff.PATTERN.fullmatch(path.name)
+        if not match or match[2] != "apply":
+            continue
+        prior = io.file(path).read_text(encoding="utf-8")
+        previous = source(prior)
+        if previous is None:
+            continue
+        old = Path(previous["root"])
+        if len(old.parts) != 2 or old.parts[0] != "tmp" or old.name == "..":
+            continue
+        previous_path = io.local(task / old)
+        if old.as_posix() != selected["root"] and not (
+                previous_path.exists() and previous_path.samefile(task / selected["root"])):
+            continue
+        seal = handoff.helper("qa-explore/scripts/evidence.py").read(prior, io)
+        if (match[5] != state["state_id"] or previous["kind"] != selected["kind"] or
+                not seal or seal.get("package") != io.key(facts) or facts["status"] == "mismatch"):
+            return True
+    return False
+
+
+def fields(body, run_inputs, package_root, copy, io):
+    """Build the two explicit bindings from the author's selected inputs, without discovery."""
+    lines = []
+    for marker in ("qa-runs:", "qa-package:", "qa-batch:", "qa-individual:"):
+        io.require(not any(s.strip().lower().startswith(marker) and not s.startswith(marker)
+                           for s in body.splitlines()), "Malformed draft entry " + marker)
+    if run_inputs is not None:
+        io.require(len(run_inputs) == 5, "Expected INT UNIT INT_LIST UNIT_LIST RUN")
+        integration, unit, int_list, unit_list, folder = run_inputs
+        lines.append("qa-runs: " + json.dumps(dict(integration=integration, unit=unit,
+                                                 lists=[int_list, unit_list], coverage_dir=folder)))
+    if package_root is not None:
+        lines.append(reference(package_root, copy))
+    for line in lines:
+        prefix = line.partition(":")[0] + ":"
+        io.require(not any(s.startswith(prefix) for s in body.splitlines()), "Duplicate draft input " + prefix)
+    return lines
 
 
 def check(state, body, inventory, runner, complete=False, final=False):
@@ -93,12 +168,18 @@ def compact(data):
     for key in ("scenarios", "cases", "deferred"):
         if type(data.get(key)) is int and data[key] >= 0:
             facts[key] = data[key]
-    facts["unmatched"] = len(data.get("unmatched", []))
+    facts["unmatched"] = len(data["unmatched"]) if isinstance(data.get("unmatched"), list) else None
     for scope in ("unit", "integration", "combined"):
         value = data.get("coverage", {}).get(scope)
         if not value:
             continue
         row = dict(missing=len(value["missing"]), extra=len(value["extra"]))
+        row["map"] = "matched" if value.get("map_status") == "matched" else "unavailable"
+        row["thresholds"] = value.get("thresholds") if type(value.get("thresholds")) is bool else None
+        row["jest_thresholds"] = [k for k in ("lines","statements","functions","branches")
+                                  if k in value.get("jest_thresholds", [])]
+        row["violations"] = [k for k in ("lines","statements","functions","branches")
+                             if k in value.get("violations", [])]
         for kind in ("jest", "product"):
             row[kind] = {}
             for key in ("lines", "statements", "functions", "branches"):
@@ -107,7 +188,15 @@ def compact(data):
                 if type(n) is int and type(hit) is int and 0 <= hit <= n:
                     row[kind][key] = [hit, n]
         facts["coverage"][scope] = row
-    facts["coverage_unavailable"] = bool(data.get("coverage_unavailable"))
+    facts["coverage_unavailable"] = not facts["coverage"] or bool(data.get("coverage_unavailable"))
+    facts["coverage_state"] = ("not-bound" if not facts["coverage"] else
+                               "incomplete" if facts["coverage_unavailable"] or any(
+                                   row["missing"] or row["extra"] or row["map"] != "matched" or
+                                   not any(v[1] for v in row["product"].values())
+                                   for row in facts["coverage"].values()) else
+                               "limits-not-met" if any(row["violations"] for row in facts["coverage"].values()) else
+                               "measured" if not all(row["thresholds"] for row in facts["coverage"].values()) else
+                               "compared")
     return facts
 
 
@@ -121,9 +210,20 @@ def render(data):
                      f"отложено задач {data['deferred']}.")
         if data.get("unmatched"):
             lines.append("- Без однозначного результата " + ", ".join(data["unmatched"]))
-    if data.get("coverage_unavailable"):
+    if not data.get("coverage"):
+        lines.append("- Покрытие не привязано. Проверьте два прогона, списки и замер для qa-runs. "
+                     "При известных исходниках без порогов доступен --measure-only для partial.")
+    elif data.get("coverage_unavailable"):
         lines.append("Часть измерений недоступна или требует сверки с исходными JSON.")
     for scope, value in data.get("coverage", {}).items():
+        if not value.get("thresholds"):
+            lines.append(f"- {scope}. Числа для обсуждения. Цели и пороги плана не согласованы.")
+        if value.get("jest_thresholds"):
+            lines.append(f"- {scope}. Учтены пороги Jest по " + ", ".join(value["jest_thresholds"]) + ".")
+        if value.get("map_status") != "matched":
+            lines.append(f"- {scope}. Сводка без подтверждения по coverageMap.")
+        if value.get("violations"):
+            lines.append(f"- {scope}. Не выполнены цели или пороги по " + ", ".join(value["violations"]) + ".")
         lines += ["", f"### {scope}", "", f"Измерено файлов из плана {value['measured']}/{value['expected']}.",
                   "", "| Метрика | Весь отчёт Jest | Измеренная часть плана |", "|---|---:|---:|"]
         def display(metric):

@@ -32,7 +32,7 @@ class ManualListReuse(unittest.TestCase):
         import test_workflow
         self.flow = test_workflow
         self.example = test_workflow.Delivery()
-        self.example.setUp()
+        self.example.setUp(with_integration=False)
         self.addCleanup(self.example.doCleanups)
         self.root, self.task = self.example.root, self.example.task
         self.source = self.root / "price.js"
@@ -570,8 +570,9 @@ class ManualListReuse(unittest.TestCase):
         self.assertFalse((self.task / "list-proofs").exists())
         self.dependency.with_suffix(".missing").rename(self.dependency)
         self.mutate()
-        with self.assertRaisesRegex(ValueError, "binding"):
+        with self.assertRaisesRegex(ValueError, "Stale --listTests"):
             self.deliver()
+        self.assertNotIn("apply", self.example.state()["current"])
         self.assertNotIn("verify", self.example.state()["current"])
 
 

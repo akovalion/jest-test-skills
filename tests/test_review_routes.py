@@ -40,6 +40,7 @@ class ReviewRoutes(unittest.TestCase):
             "#### Scenario: adds 1\n- **WHEN** input is 1\n- **THEN** output is 2\n")
         (self.change / "proposal.md").write_text("## Impact\ncost\n")
         (self.root / "price.js").write_text("module.exports = x => x+1")
+        (self.root / "flow.test.js").write_text("test('int', () => expect(add(1)).toBe(2))")
         (self.change / "design.md").write_text('coverage-policy: {"combined":{"files":["price.js"],"goals":{"lines":90},"baseline":{}}}\n'
                                                "## Existing Tests\nNo previous tests in src or test.\n")
         self.tasks = self.change / "tasks.md"
@@ -70,6 +71,13 @@ class ReviewRoutes(unittest.TestCase):
             text += "\n" + manual_evidence(self.state()) + "\n" + run_evidence(self.task, refresh=True)
             return self.deliver(text)
         Path(self.state()["next"][role]).write_text(text + "\n")
+
+    def discussion(self, text):
+        state = self.state()
+        name = Path(state["next"]["verify"]).name
+        (self.task / ("draft-" + name)).write_text("discussion\n" + text)
+        flow = review.handoff.helper("qa-explore/scripts/workflow.py")
+        return flow.publish(self.root, None, "verify", name, flow.timing(None))
 
     def deliver(self, text):
         state = self.state()
@@ -122,7 +130,9 @@ class ReviewRoutes(unittest.TestCase):
         refs = third["sources"][self.test.name]
         self.assertEqual(Path(refs["prior"]).read_bytes(), middle)
         self.assertEqual(Path(refs["full"]).read_bytes(), original)
-        self.assertEqual(len(list((self.task / "review-sources").iterdir())), 2)
+        saved = list((self.task / "review-sources").iterdir())
+        self.assertEqual(len(saved), 3)  # Two unit revisions and the unchanged integration suite.
+        self.assertEqual({p.read_bytes() for p in saved}, {original, middle, (self.root/"flow.test.js").read_bytes()})
         Path(refs["full"]).write_bytes(b"damaged")
         with self.assertRaisesRegex(ValueError, "snapshot changed"):
             self.submit(third, "changes", LOCAL, "open T1 repeat test_fixes | still missing")
@@ -196,7 +206,7 @@ class ReviewRoutes(unittest.TestCase):
         self.assertEqual(last["open"], {"D1": "repeat", "E1": "repeat"})
         self.assertEqual(last["closed"], ["T1"])
         self.assertEqual(last["reason"], follow["reason"])
-        self.record("verify", "discussion\nOpen questions and missing proof")
+        self.discussion("Open questions and missing proof")
         self.assertEqual(self.state()["route"]["action"], "collect-evidence")
         self.test.write_text(self.test.read_text() + "\n")
         self.record("apply", "done\nUpdated test fixture")
@@ -287,7 +297,7 @@ class ReviewRoutes(unittest.TestCase):
         self.deliver("partial\n" + proof)
         first = self.preview()
         self.submit(first, "changes", "open E1 initial evidence | need both run results")
-        self.record("verify", "discussion\nWaiting for both runs")
+        self.discussion("Waiting for both runs")
         self.deliver("done\n" + proof + "\n" + run_evidence(self.task))
         info = self.preview()
         self.assertEqual((info["mode"], info["pending"], info["added"]), ("focus", ["E1"], ["apply", "qa-runs"]))
@@ -366,11 +376,14 @@ class ReviewRoutes(unittest.TestCase):
         result = self.submit(self.enter_tests(), "changes", "open D1 initial team_decision | confirm contract")
         self.assertEqual(result["route"]["action"], "qa-verify")
         self.assertFalse(result["categories"]["test_fixes"])
-        self.record("verify", "discussion\nOpen question for the team")
+        self.discussion("Open question for the team")
         state = self.state()
         self.assertEqual(state["route"]["action"], "team-decision")
         flow = review.handoff.helper("qa-explore/scripts/workflow.py")
         report = flow.audit(state)
+        self.assertIn("Можно открыть CR на Хабе для обсуждения.", report)
+        self.assertEqual(flow.audit(state, portable=True)["current"]["cr"], "discussion")
+        self.assertIn("в самом CR", state["route"]["reason"])
         self.assertIn("Правки тестов 0", report)
         self.assertIn("Решения команды 1. D1. " + result["owners"]["team_decision"], report)
         self.assertEqual(state["reports"]["tests"]["result"], "changes")

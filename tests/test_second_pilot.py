@@ -359,13 +359,17 @@ class Pilot(unittest.TestCase):
         c = workflow.Delivery()
         c.setUp()
         self.addCleanup(c.doCleanups)
-        c.begin()
+        # Keep the plan receipt on the same simulated clock as Begin and Apply.
+        with patch("time.time", return_value=1):
+            c.begin()
         def clock(end):
             return dict(started=30, ended=end, seconds=end-30, wait=0, work=end-30)
         workflow.flow.pause(c.root,None,clock(40))
         state,key = c.draft()
         workflow.flow.deliver(state,key,clock(50))
-        self.assertEqual(workflow.flow.audit(c.state(),portable=True)["time"]["covered"],49)
+        stats = workflow.flow.audit(c.state(),portable=True)["time"]
+        self.assertEqual((stats["span"], stats["covered"], stats["unassigned"], stats["invalid_resume"]),
+                         (49, 39, 10, 1))
         report = workflow.flow.audit(c.state())
         self.assertIn("Суммы работы и ожидания неизвестны",report)
         self.assertNotIn("работа 47",report)

@@ -574,7 +574,7 @@ def hook_outputs(directory):
 
 
 def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, journal_lines=None, body=None,
-             on_failure=None):
+             on_failure=None, draft_fields=None):
     """Recheck journal bindings and raw evidence without invoking Jest or writing to T."""
     task = Path(state["task"])
     reports = state["reports"]
@@ -584,6 +584,12 @@ def delivery(state, checked_packaging_files=None, *, manual=(), assess=None, jou
     if body is None:
         body = file(Path(reports["apply"]["path"])).read_text(encoding="utf-8")
     rows = [line for line in body.splitlines() if line.startswith("qa-batch:")]
+    # Only the author may assemble missing fields. Readers never infer a binding.
+    if latest and not rows and draft_fields is not None:
+        require(not any(line.strip().lower().startswith("qa-batch") for line in body.splitlines()),
+                "Malformed qa-batch. Remove the invalid entry or supply the accepted ID")
+        rows = ["qa-batch: " + latest]
+        draft_fields.extend(rows)
     if latest is None and not rows:
         return  # v3 handoff or a fully manual mutation review
     require(latest and rows == ["qa-batch: " + latest], "Current Apply needs its latest qa-batch")

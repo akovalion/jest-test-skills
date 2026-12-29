@@ -20,7 +20,7 @@ CLOCK = dict(started=1, ended=30, seconds=29, wait=12, work=17)
 
 
 class Delivery(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, with_integration=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name).resolve()
@@ -45,6 +45,8 @@ class Delivery(unittest.TestCase):
         (self.folder / "proposal.md").write_text("## Impact\ncost")
         (self.root / "price.js").write_text("module.exports = x => x*2")
         (self.root / "price.test.js").write_text("test('Double', () => expect(double(2)).toBe(4))")
+        if with_integration:
+            (self.root / "flow.test.js").write_text("test('int', () => expect(double(2)).toBe(4))")
         (self.folder / "design.md").write_text('coverage-policy: {"combined":{"files":["price.js"],"goals":{"lines":95},"baseline":{}}}\n'
                                               "## Existing Tests\nReview the original price test.\n")
         self.tasks = self.folder / "tasks.md"
@@ -56,8 +58,13 @@ class Delivery(unittest.TestCase):
         return flow.handoff.inspect(self.root)
 
     def record(self, role, content):
-        path = Path(self.state()["next"][role])
-        path.write_text(content + "\nSynthetic fixture only\n")
+        state = self.state()
+        path = Path(state["next"][role])
+        body = content + "\nSynthetic fixture only\n"
+        if role == "verify" and content == "discussion":
+            proof = flow.handoff.discussion_proof(path, body, state["reports"], CLOCK)
+            body += flow.CLOCK + json.dumps(dict(CLOCK, discussion_proof=proof)) + "\n"
+        path.write_text(body)
         return path
 
     def begin(self):

@@ -381,6 +381,10 @@ def template(state):
                            targets=[dict(task=label, contract=contract_id(label, row),
                                          line=None, matcher=None, then=spec["effect"])]))
     return dict(status="draft", excluded=excluded,
+                author_check=["Сопоставьте каждый THEN с наблюдаемым эффектом и точным утверждением.",
+                              "Проверьте аргументы, число вызовов и отсутствие запрещённых действий.",
+                              "Для повтора используйте различимые данные. Для стыка назовите две реальные части.",
+                              "Укажите первое утверждение, которое нарушит выбранная поломка."],
                 matcher_guide=dict(batch=checker.DIRECT, exact_diagnostic=sorted(checker.DETAILS),
                                    inspect=[".not", "toThrow", "toThrowError"], other="individual"),
                 draft=dict(plan_id=state["plan_id"], adapter="auto", groups=groups))
@@ -650,7 +654,7 @@ def target_issues(spec, tasks):
     return issues
 
 
-def context(state, spec, files=None, *, measured=None):
+def context(state, spec, files=None, *, measured=None, preview=False):
     root, task = Path(state["module"]), Path(state["task"])
     require("begin" in state["current"], "Needs the current approved plan")
     tasks = targets(task_map(Path(state["directory"]) / "tasks.md"))
@@ -663,6 +667,16 @@ def context(state, spec, files=None, *, measured=None):
     inputs = jest_inputs(root, package)
     test_bytes = {}
     jobs = groups(root, spec, tasks, inputs=inputs, package=package, test_bytes=test_bytes)
+    warnings, indices = [], {}
+    for job in jobs if preview else ():
+        name = job["file"]
+        if name not in indices:
+            indices[name] = checker.assertion_index(test_bytes[name])
+        for target in job["targets"]:
+            warning = checker.coordinate_warning(indices[name], target["task"], name,
+                                                 target["line"], target["matcher"])
+            if warning:
+                warnings.append(warning)
     command = io.executable(root)
     # Only use the inventory captured by the same handoff inspection, never across a Jest launch.
     inventory = dict(files) if files is not None else pc.inventory(root)["files"]
@@ -698,6 +712,7 @@ def context(state, spec, files=None, *, measured=None):
     if "editorial_from" in spec:
         editorial_inputs(state, task, spec["editorial_from"], transfer, jobs)
     return dict(jobs=jobs, original_groups=len(spec["groups"]), command=command, runtime=runtime,
+                coordinate_warnings=warnings,
                 runtime_parts=parts, runtime_seconds=runtime_seconds, timings=timings,
                 token=io.key([base, inventory, spec]), tasks=tasks, approvals=reviewed, transfer=transfer)
 
@@ -1010,7 +1025,7 @@ def accepted_run(batch, spec, state, last, journal):
 
 
 def prepare(state, spec, fresh, files=None, *, journal=None):
-    batch = context(state, spec, files)
+    batch = context(state, spec, files, preview=True)
     task, begin = Path(state["task"]), Path(state["reports"]["begin"]["path"]).name
     if journal is None:
         journal = io.read_journal(task)
@@ -1093,6 +1108,7 @@ def overview(batch):
         for target in job["targets"]:
             checks.setdefault(target["matcher"], []).append(target["task"])
     return dict(preview=batch["preview"], retry_of=batch.get("retry_of"), groups=len(jobs), adapter=jobs[0]["adapter"],
+                coordinate_warnings=batch.get("coordinate_warnings", []),
                 checks=[dict(matcher=m, tasks=ids, mode=mode, reason=reason)
                         for m, ids in checks.items()
                         for mode, reason in [checker.batch_description(m)]],
@@ -1320,7 +1336,7 @@ def assess(state, run, args, files=None, *, result=None, measured=None, journal=
     after = targets(task_map(Path(state["directory"]) / "tasks.md"))
     require(all(after[label]["done"] for label in ids), "Tasks not checked")
     return dict(status="accepted", run=run.name, tasks=sorted(ids), launches=result["launches"],
-                files_id=state["files_id"], plan_id=state["plan_id"])
+                files_id=state["files_id"], plan_id=state["plan_id"], reference="qa-batch: " + run.name)
 
 
 def individual_plan(state, label, name, matcher=None, line=None):
@@ -1345,6 +1361,8 @@ def individual_plan(state, label, name, matcher=None, line=None):
         route, reason = checker.matcher_route(matcher, checker.assertion_context(lines, line))
         require(route != "inspect", f"{label} inspect - {reason}")
         check = dict(mode="individual", matcher=matcher, line=line, batch=route, reason=reason)
+        check["coordinate_warning"] = checker.coordinate_warning(
+            checker.assertion_index("\n".join(lines).encode("utf-8")), label, row["file"], line, matcher)
     identifier = uuid.uuid4().hex
     folder = io.local(task / "mutation-individual" / identifier)
     require(not folder.exists(), "Use a new individual folder")
@@ -1410,7 +1428,7 @@ def individual_proof(state, row, data, log, protected=None, *, on_failure=None):
     return proof
 
 
-def verified_targets(state, *, strict=False, files=None, bindings=None, on_failure=None):
+def verified_targets(state, *, strict=False, files=None, bindings=None, on_failure=None, draft_fields=None):
     """Every checked scenario must have exactly one current, attributable proof."""
     task = Path(state["task"])
     log = io.read_journal(task)
@@ -1441,7 +1459,7 @@ def verified_targets(state, *, strict=False, files=None, bindings=None, on_failu
         return assess(state, run, argparse.Namespace(accept=False), files, result=result, measured=measured, journal=log)
 
     result = io.delivery(state, manual=manual, assess=semantic_check if strict else None,
-                         journal_lines=log, body=body, on_failure=on_failure)
+                         journal_lines=log, body=body, on_failure=on_failure, draft_fields=draft_fields)
     covered = set(result["lines"]) if result else set()
     require(not covered.intersection(manual), "Duplicate batch and individual targets")
     actual = covered.union(manual)
