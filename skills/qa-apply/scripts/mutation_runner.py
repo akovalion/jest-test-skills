@@ -740,6 +740,8 @@ def check_route(root, change, *, capture_files=None, capture_log=None):
             "Resolve pending questions in qa-update before the next mutation")
     require("begin" in state.get("current", ()) and state["reports"]["plan"]["result"] == "ok"
             and state["reports"]["begin"]["result"] == "started", "Approve the current plan first")
+    if "tests" in state["current"] and state["route"]["action"] == "review-tests":
+        raise ValueError("No new evidence needed before review-tests. Recheck the independent review first.")
     require("apply" not in state["current"] or
             ("tests" in state["current"] and state["reports"]["tests"]["result"] in ("changes", "limited"))
             or ("verify" in state["current"] and state["reports"]["verify"]["result"] == "blocked")
@@ -1445,6 +1447,11 @@ def verified_targets(state, *, strict=False, files=None, bindings=None, on_failu
     actual = covered.union(manual)
     require(expected == actual, "Unverified mutation targets: " + ", ".join(sorted(expected ^ actual)))
     if bindings is not None:
+        # Only the selected receipts belong to this delivery, including reused groups.
+        bindings["proof_dirs"] = ["mutation-individual/" + name for name in identifiers]
+        if result:
+            bindings["proof_dirs"].append("mutation-runs/" + result["id"])
+            bindings["proof_dirs"].extend("mutation-backup/" + e["id"] for e in result["evidence"])
         if on_failure:
             bindings["review_rows"] = {
                 k:dict(rows[k], scenario=original_rows[rows[k].get("parent", k)]["title"])

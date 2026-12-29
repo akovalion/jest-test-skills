@@ -129,7 +129,10 @@ class Delivery(unittest.TestCase):
         state, key = self.draft()
         flow.deliver(state, key, dict(CLOCK, started=30, ended=59))
         self.assertFalse(Path(state["delivery"]["draft"]).exists())
-        self.record("tests", "limited")
+        info, _ = review.prepare(self.root, None)
+        Path(info["draft"]).write_text("limited\nindependent: yes\nopen E1 initial evidence | Synthetic missing evidence\n" +
+                                     "\n".join(f"axis {a} | fixture evidence" for a in info["axes"]))
+        review.submit(self.root, None, False, info["key"], None, "tests")
         name, draft = self.stage("verify", "discussion\nSynthetic missing evidence")
         with flow.io.locked(self.root), self.assertRaisesRegex(ValueError, "active"):
             flow.publish(self.root, None, "verify", name, CLOCK)

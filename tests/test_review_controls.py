@@ -136,7 +136,8 @@ class ReviewControls(unittest.TestCase):
         c.collect("--individual")
         c.mutate()
         state,key = c.deliver(capture=True)
-        for mode,reason in (("rename","fullName"), ("stale","startTime"), ("low","Coverage goals")):
+        for mode,reason in (("rename","fullName"), ("stale","startTime"),
+                            ("mixed","Coverage map and summary disagree"), ("low","Coverage goals")):
             with self.subTest(mode=mode):
                 saved = {}
                 for file in ("unit.json","coverage-proof/combined/run.json","coverage-proof/combined/coverage-summary.json"):
@@ -144,9 +145,12 @@ class ReviewControls(unittest.TestCase):
                     saved[path] = path.read_bytes()
                     data = json.loads(saved[path])
                     if file.endswith("summary.json"):
-                        if mode=="low":
+                        if mode in ("low","mixed"):
                             for fields in data.values():
                                 fields["lines"].update(covered=0,pct=0)
+                                fields["statements"].update(covered=0,pct=0)
+                    elif mode=="low" and file.endswith("run.json"):
+                        data["coverageMap"][str(c.source)]["s"]["0"] = 0
                     elif mode=="stale":
                         data["startTime"] = 1
                     elif mode=="rename":

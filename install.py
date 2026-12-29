@@ -34,7 +34,7 @@ REFERENCES = {
                    "openspec openspec-checks patterns quick-routes recon review standard"),
 }
 SCRIPTS = {
-    "qa-explore": "handoff plan_check plan_lint preflight questions workflow layout summary delivery",
+    "qa-explore": "handoff plan_check plan_lint preflight questions workflow layout summary delivery evidence",
     "unit-tests": "mutation_check spec_coverage coverage_gate verify_evidence",
     "qa-apply": "mutation_runner mutation_io circus27",
     "test-review": "review_scope property_review",

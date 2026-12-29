@@ -8,7 +8,7 @@ import os
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_mutation_proof import manual_evidence
+from test_mutation_proof import coverage_map, manual_evidence
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills/qa-explore/scripts/handoff.py'
 count = 0
 
@@ -153,6 +153,7 @@ with tempfile.TemporaryDirectory() as folder:
         dict(ancestorTitles=['parcel', 'Ship'], title=t, fullName='parcel Ship '+t, status='passed',
              numPassingAsserts=1, retryReasons=[], invocations=1, failing=False)]) for t in ('Old', 'New')]
     (folder / 'run.json').write_text(json.dumps(dict(success=True, wasInterrupted=False, startTime=started, numTotalTests=2,
+        coverageMap=coverage_map(source),
         numPassedTests=2,numPassedTestSuites=2,numTotalTestSuites=2,testResults=all_suites)))
     helper = SCRIPT.parents[2] / 'unit-tests/scripts/coverage_gate.py'
     result = subprocess.check_output([sys.executable, '-I', str(helper)], cwd=module,

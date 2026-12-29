@@ -118,8 +118,7 @@ def measurements(summary, expected, root, inventory):
     return data
 
 
-def compare(policy, config, summary, root, inventory, *, facts=None, measure_only=False):
-    expected, goals, baseline = scope_targets(policy, root)
+def validate_config(config, root):
     glob = config["globalConfig"]
     require(glob["rootDir"] == str(root) and len(config["configs"]) == 1
             and config["configs"][0]["rootDir"] == str(root), "Wrong Jest root or multiple projects")
@@ -136,14 +135,24 @@ def compare(policy, config, summary, root, inventory, *, facts=None, measure_onl
         threshold = {}
     require(isinstance(threshold, dict) and set(threshold) <= {"global"},
             "Scoped thresholds require a separate check")
-    current = limits(threshold.get("global", {}), True)
+    return limits(threshold.get("global", {}), True)
+
+
+def compare(policy, config, summary, root, inventory, *, facts=None, measure_only=False):
+    expected, goals, baseline = scope_targets(policy, root)
+    current = validate_config(config, root)
+    glob = config["globalConfig"]
     observed = {Path(p).relative_to(root).as_posix() for p in summary if p != "total"}
     info = measurements(summary, expected, root, inventory)
     if facts is not None:
         facts.update(info)
-    if measure_only:
-        return []
-    require(goals or baseline, "Discussion only. Define a reviewed coverage target or threshold")
+    if not measure_only:
+        require(goals or baseline, "Discussion only. Define a reviewed coverage target or threshold")
+        verify_scope(glob, expected, observed, info, root)
+    return compare_metrics(info, goals, baseline, current, measure_only)
+
+
+def verify_scope(glob, expected, observed, info, root):
     require(observed == set(expected), "Measured files differ from reviewed coverage scope. Missing " +
             str(info["missing"]) + ", extra " + str(info["extra"]))
     for literal in glob.get("collectCoverageFrom") or []:
@@ -151,6 +160,9 @@ def compare(policy, config, summary, root, inventory, *, facts=None, measure_onl
             rel = Path(literal.replace("<rootDir>", str(root)))
             require((rel.relative_to(root) if rel.is_absolute() else rel).as_posix() in observed,
                     "Explicit Jest coverage target is missing")
+
+
+def compare_metrics(info, goals, baseline, current, measure_only):
     rows = []
     for key in KEYS:
         value = info["jest"][key]
@@ -167,8 +179,33 @@ def compare(policy, config, summary, root, inventory, *, facts=None, measure_onl
                 issues.append(label)
         rows.append(dict(metric=key, goal=goal, baseline=old, jest=active,
                          actual=measured if total else None, issues=issues))
-    require(any(r["actual"] is not None for r in rows), "No coverage observations")
+    if not measure_only:
+        require(any(r["actual"] is not None for r in rows), "No coverage observations")
     return rows
+
+
+def reconcile_map(report, summary):
+    """Istanbul counts an executed line once, regardless of statements on that line."""
+    files = report["coverageMap"]
+    require(isinstance(files, dict) and files.keys() == set(summary) - {"total"}, "Coverage map file mismatch")
+    for path, data in files.items():
+        statements, functions, branches = data["s"], data["f"], data["b"]
+        for counts, mapping in ((statements,"statementMap"), (functions,"fnMap"), (branches,"branchMap")):
+            require(isinstance(counts,dict) and counts.keys() == data[mapping].keys(),
+                    "Coverage map keys mismatch")
+        lines = {}
+        for identifier, count in statements.items():
+            line = data["statementMap"][identifier]["start"]["line"]
+            require(type(line) is int and line > 0 and type(count) is int and count >= 0, "Invalid statement counter")
+            lines[line] = max(lines.get(line, 0), count)
+        require(all(isinstance(row, list) for row in branches.values()), "Invalid branch counters")
+        hits = {"lines":lines.values(), "statements":statements.values(), "functions":functions.values(),
+                "branches":[n for group in branches.values() for n in group]}
+        for key, values in hits.items():
+            require(all(type(n) is int and n >= 0 for n in values), "Invalid coverage counters")
+            measured = summary[path][key]
+            require((len(values),sum(n > 0 for n in values)) == (measured["total"],measured["covered"]),
+                    "Coverage map and summary disagree on " + key + " for " + path)
 
 
 def check_report(data, code_time, end_time):
@@ -217,7 +254,8 @@ def check_run(data, expected, code_time, end_time, *, reduced=False):
     return actual
 
 
-def evaluate(state, inventory, code_time, suites=None, *, details=None, observations=None, measure_only=False):
+def evaluate(state, inventory, code_time, suites=None, *, details=None, observations=None,
+             measure_only=False, configs_only=False, coverage_lists=None, require_run=False):
     root, task = Path(state["module"]), Path(state["task"])
     design = local(Path(state["directory"]) / "design.md")
     # compare() validates each target once against the actual files.
@@ -234,7 +272,9 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
     for scope in sorted(policy):
         values = []
         files = ["config.json", "coverage-summary.json"]
-        if suites is not None or (task / folder / scope / "run.json").exists():
+        if configs_only:
+            files = ["config.json"]
+        elif require_run or measure_only or suites is not None or (task / folder / scope / "run.json").exists():
             files.append("run.json")
         observed_at = {}
         started = time.monotonic()
@@ -261,6 +301,11 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
         expected_output = task / folder / scope
         require(output and Path(output) == expected_output,
                 f"Expected --coverageDirectory={expected_output} for {scope}")
+        if configs_only:
+            scope_targets(policy[scope], root)
+            validate_config(values[0], root)
+            continue
+        mapped = len(values) == 3 and "coverageMap" in values[2]
         if len(values) == 3:
             expected = None
             if suites is not None:
@@ -268,6 +313,10 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
             check_run(values[2], expected, code_time,
                       min(observed_at["coverage-summary.json"], observed_at["run.json"]),
                       reduced=values[0].get("version") == "27.5.1")
+            if mapped:
+                reconcile_map(values[2], values[1])
+            else:
+                require(measure_only, "Missing coverageMap for " + scope + ". Measurement only")
         measurement = {}
         try:
             for row in compare(policy[scope], values[0], values[1], root, inventory,
@@ -279,6 +328,7 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
             # Keep valid counters for every scope even if comparison is blocked.
             issues.append(scope + ": " + str(error))
         if details is not None:
+            measurement["map_status"] = "matched" if mapped else "unavailable"
             details[scope] = dict(measurements=measurement,
                 read_json_seconds=round(loaded - started, 6),
                 validation_seconds=round(time.monotonic() - loaded, 6),
@@ -288,8 +338,23 @@ def evaluate(state, inventory, code_time, suites=None, *, details=None, observat
     if "unit" in policy:
         require(selectors[0] != selectors[1], "Both levels select the same test suite")
     require(not issues, " | ".join(issues))
+    if configs_only:
+        count = 3 if "combined" in policy else 2
+        require(coverage_lists and len(coverage_lists) == count,
+                "Supply --coverage-lists INT UNIT" + (" COMBINED" if count == 3 else ""))
+        selection = lists(root, inventory, coverage_lists[:2], state, membership_only=True)
+        require(selection["status"] == "ok", "Incomplete coverage selection. Check --listTests")
+        if count == 3:
+            names = json.loads(local(coverage_lists[2].absolute()).read_text(encoding="utf-8-sig"))
+            require(isinstance(names, list) and len(names) == selection["suites"] and
+                    set(names) == set(selection["files"]["integration"] + selection["files"]["unit"]),
+                    "Partial coverage selection. Check combined --listTests")
+        missing = [k for k, v in policy.items() if not (v["goals"] or v["baseline"])]
+        return dict(status="ok", configs_only=True, without_thresholds=missing,
+                    coverage_mode="measure-only" if missing else "compare")
     if measure_only:
-        return dict(status="measured", artifacts=artifacts)
+        thresholds = [r for r in rows if any(r[k] is not None for k in ("goal","baseline","jest"))]
+        return dict(status="measured", artifacts=artifacts, **({"rows":thresholds} if thresholds else {}))
     binding = [state["module"], state["change"], inventory, artifacts]
     stamp = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
     return dict(status="limited" if any(r["issues"] for r in rows) else "ok",
@@ -379,7 +444,8 @@ def _restored_lists(state, pair, newer, bindings):
     return proof.relative_to(task).as_posix(), io.sha(expected)
 
 
-def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bindings=None, list_hashes=None):
+def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bindings=None, list_hashes=None,
+          membership_only=False):
     require(len(paths) == 2, "Expected integration and unit --listTests JSON")
     files = {"integration": [], "unit": []}
     expected = {name for name in inventory if not name.startswith("openspec/")
@@ -442,6 +508,9 @@ def lists(root, inventory, paths, state=None, *, partial=False, capture=None, bi
         missing = sorted(planned.keys() - discovered)
         require(not missing, "Missing planned tests: " + ", ".join(missing))
         result["empty_level"] = empty_level
+    if membership_only:
+        # Membership alone never creates a temporal binding. Apply and Verify still check freshness.
+        return result
     oldest = min(row[2] for row in pair)
     newer = {name: stamp for name, stamp in times.items() if stamp > oldest}
     if newer:
@@ -516,6 +585,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--change")
     parser.add_argument("--coverage-dir", help="Relative coverage directory inside T (default: coverage-proof)")
+    parser.add_argument("--coverage-lists", type=Path, nargs="+", help="Actual --listTests files, INT UNIT [COMBINED]")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--configs-only", action="store_true", help="Check effective config JSON before running coverage")
+    mode.add_argument("--measure-only", action="store_true", help="Measurements for partial, no approval or coverage receipt")
     parser.add_argument("--lists", nargs=2, type=Path, metavar=("INT", "UNIT"))
     parser.add_argument("--individual", action="store_true", help="Bind fresh lists in T before manual mutations")
     parser.add_argument("--preview", action="store_true", help="With --lists, also preview the prepared mutation plan")
@@ -534,6 +607,9 @@ if __name__ == "__main__":
         handoff._self = handoff
         inventory = {}
         combined = args.openspec is not None or args.jest or args.base_spec
+        require(not args.coverage_lists or args.configs_only, "Use --coverage-lists with --configs-only")
+        require(not args.configs_only or not combined, "Use --configs-only before collecting reports")
+        require(not args.lists or not (args.configs_only or args.measure_only), "Coverage mode requires a coverage directory")
         require(not args.lists or (not combined and args.coverage_dir is None), "Use --lists before coverage")
         require(not combined or (args.openspec and len(args.jest) == 2),
                 "Use --openspec and two --jest reports, integration then unit")
@@ -556,7 +632,11 @@ if __name__ == "__main__":
                     suites, count, show_hash = scenario_suites(state, args, handoff, code_time)
                 details = {}
                 try:
-                    result = evaluate(state, inventory, code_time, suites, details=details)
+                    result = evaluate(state, inventory, code_time, suites, details=details,
+                                      configs_only=args.configs_only, measure_only=args.measure_only,
+                                      coverage_lists=args.coverage_lists, require_run=True)
+                    if args.measure_only:
+                        result["maximum"] = "partial"
                 except ValueError:
                     if details:
                         print(json.dumps(dict(status="unverified", details=details), ensure_ascii=False))
@@ -566,7 +646,7 @@ if __name__ == "__main__":
                     result["scenarios"] = dict(status="ok", count=count)
                 # This same inspection already computed the current Apply draft.
                 # --deliver independently checks the plan, route, evidence and key under lock.
-                if (result["status"] == "ok" and "delivery" in state
+                if (not args.configs_only and result["status"] == "ok" and "delivery" in state
                         and state["reports"]["begin"].get("verified_start")
                         and state["route"]["action"] in ("qa-apply", "collect-evidence", "inspect-verify")):
                     result.update(delivery=state["delivery"], plan_id=state["plan_id"], files_id=state["files_id"])
@@ -580,7 +660,7 @@ if __name__ == "__main__":
         else:
             result["total_seconds"] = round(time.monotonic() - started, 6)
         print(json.dumps(result, ensure_ascii=False))
-        sys.exit(0 if result["status"] == "ok" else 1)
+        sys.exit(0 if result["status"] in ("ok", "measured") else 1)
     except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError, RuntimeError) as error:
         print("Coverage not verified: " + str(error), file=sys.stderr)
         sys.exit(2)

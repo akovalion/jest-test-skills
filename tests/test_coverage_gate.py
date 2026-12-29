@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+from test_mutation_proof import coverage_map
 
 
 def helper(name):
@@ -158,7 +159,9 @@ class ManualListReuse(unittest.TestCase):
             row = dict(name=str(suite), status="passed", assertionResults=[case])
             (self.task / (name + ".json")).write_text(report([row]))
             all_rows.append(row)
-        (folder / "run.json").write_text(report(all_rows))
+        run = json.loads(report(all_rows))
+        run["coverageMap"] = coverage_map(self.source)
+        (folder / "run.json").write_text(json.dumps(run))
         paths = dict(integration="integration.json", unit="unit.json", coverage_dir="coverage-proof",
                      lists=[p.name for p in self.pair])
         state, key = self.example.draft("done\nqa-runs: " + json.dumps(paths))
@@ -677,6 +680,7 @@ class Coverage(unittest.TestCase):
     def test_coverage_run_is_bound_to_suites_names_and_actual_output(self):
         suites = {level:{str(self.root/(level+".test.js")):[level+" result"]} for level in ("unit","integration")}
         data = dict(success=True, wasInterrupted=False, startTime=self.source.stat().st_mtime_ns//1000000,
+                    coverageMap=coverage_map(self.source, 10, 9),
                     numPassedTests=2, numTotalTests=2,
                     numPassedTestSuites=2, numTotalTestSuites=2,
                     testResults=[dict(name=file, status="passed",
@@ -724,6 +728,7 @@ class Coverage(unittest.TestCase):
 
         def result(case):
             run.write_text(json.dumps(dict(success=True, wasInterrupted=False,
+                coverageMap=coverage_map(self.source, 10, 9),
                 startTime=self.source.stat().st_mtime_ns//1000000, numPassedTests=1, numTotalTests=1,
                 numPassedTestSuites=1, numTotalTestSuites=1, testResults=[dict(name="math.test.js",
                 status="passed", assertionResults=[case])])))

@@ -169,13 +169,10 @@ def submission(state, mutations, runs, bindings, parts):
 def check_submission(state, bindings, mutations, runs, runner, *, final=False):
     body = bindings["apply_body"]
     rows = [line.partition(":")[2] for line in body.splitlines() if line.startswith("qa-submission:")]
-    if not rows:
-        # Legacy unbound manual reports are still readable, but carry no runtime approval.
-        require(not final or bindings["runtime"] or any(line.startswith("qa-list-proof: ")
-                for line in body.splitlines()), "Manual Apply has no runtime binding. Collect current evidence.")
-        return
-    require(len(rows) == 1, "Duplicate Apply binding")
-    saved = json.loads(rows[0], object_pairs_hook=unique_fields)
+    require(len(rows) == 1, "Missing or duplicate Apply binding. Restore the original submission.")
+    saved = handoff.helper("qa-explore/scripts/evidence.py").read(body, runner.io)
+    require(saved is not None, "Missing Apply inventory. Restore the original submission.")
+    saved.pop("index")
     parts = {}
     if bindings["manual"] and not bindings["runtime"]:
         if saved.get("runtime"):
@@ -251,7 +248,17 @@ def checked_runs(task, paths, *, facts=None, planned=(), counts=None, progress=N
             observed[name] = (data, hashes[name])
         if facts is not None:
             # Only for duplicate detection. Final approval still requires exact original bytes.
-            facts.append(digest(data))
+            if name in coverage_names and name.endswith("/config.json"):
+                # Only the checked output directory may move. Never normalize the acceptance hashes.
+                target = str(task / Path(name).parent)
+                def portable(options):
+                    if options.get("coverageDirectory") == target:
+                        return dict(options, coverageDirectory="<coverage-output>")
+                    return options
+                facts.append(digest(dict(data, globalConfig=portable(data["globalConfig"]),
+                                         configs=[portable(c) for c in data["configs"]])))
+            else:
+                facts.append(digest(data))
         if name in paths["lists"]:
             require(isinstance(data, list) and data and all(isinstance(s, str) and s.strip() for s in data),
                     "A done delivery requires two nonempty Jest lists. Use partial for a missing level.")
@@ -470,9 +477,12 @@ def comparison(task, current, previous, baseline_files):
     return sources
 
 
-def prepare(root, change, force=False, expect=None, *, context=None, run_facts=None):
-    files, timeline = {}, {}
-    state = handoff.inspect(root, change, capture_files=files, history=timeline)
+def prepare(root, change, force=False, expect=None, *, context=None, run_facts=None, prepared=None):
+    if prepared is None:
+        files, timeline = {}, {}
+        state = handoff.inspect(root, change, capture_files=files, history=timeline, refresh=False)
+    else:
+        state, files, timeline = prepared
     if context is not None:
         context.update({k: v for k, v in state.items() if k not in ("delivery", "next", "route")})
     role = state["review_mode"]
@@ -594,8 +604,14 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
             data["lint_digest"] = digest(lint["issues"])
     else:
         data.update(delivery=reports["apply"], mutations=mutations, evidence_error=evidence_error, runs=runs)
+        if not verified:
+            inventory = handoff.helper("qa-explore/scripts/evidence.py").inspect(state, files, handoff, diagnostic)
+            if inventory is not None:
+                data.update(inventory=inventory, diagnostic=diagnostic)
         if verified and view:
             data["observations"] = view
+    active = role == "tests" and handoff.helper("qa-apply/scripts/mutation_runner.py").unfinished(task)
+    current_tests = role == "tests" and role in state["current"]
     # Reopening an unchanged, verified review only shows its existing conclusion.
     # A Verify recall removes that role from current. A new review requires a new key.
     if (not force and old and role in state["current"]
@@ -612,7 +628,7 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
         return dict(role=role, mode="existing", report=str(history[-1][1]), result=old["result"],
                     reason="Текущая версия уже проверена. Сверь внешние факты и ограничения.",
                     categories=categories, owners=owners(role, categories), pending=pending,
-                    route=route, evidence_mode=evidence_mode, diagnostic=diagnostic,
+                    route=handoff.resolved(state, True, diagnostic, active), evidence_mode=evidence_mode, diagnostic=diagnostic,
                     evidence_ok=verified, evidence_error=evidence_error, suite_counts=counts, observations=view,
                     changed_files=[], files_since_full=physical_changes(reference, files), dependencies=[],
                     reasons=["Входы и заключение прежние"], prior_reasons=old.get("reasons", [])), data
@@ -657,16 +673,26 @@ def prepare(root, change, force=False, expect=None, *, context=None, run_facts=N
                 kit=handoff.KIT_VERSION, schema=handoff.RECEIPT_VERSION, suite_counts=counts)
     stamp = [state["next"][role], base, local, reports, pending, mode, state["questions"]]
     stamp.extend((journals, verified, reason, evidence_mode, mutations, evidence_error, runs))
-    stamp.extend((prior_hash, data.get("baseline"), focus, diagnostic, reasons, full_changes))
+    stamp.extend((prior_hash, data.get("baseline"), focus, diagnostic, reasons, full_changes, data.get("inventory")))
     if property_checks is not None and verified:
         stamp.append(digest(property_checks))
     key = digest(stamp)
+    if current_tests or active:
+        route = handoff.resolved(state, False, diagnostic, active)
     info = dict(key=key, mode=mode, reason=reason, route=route, evidence_ok=verified, role=role, evidence_mode=evidence_mode,
                 axes=AXES[role], pending=pending, categories=groups(old or {"open": pending}),
                 changed=changed, dependencies=dependencies, report=state["next"][role],
                 changed_files=changes, files_since_full=full_changes, reasons=reasons, diagnostic=diagnostic,
                 prior=str(history[-1][1]) if history else None, draft=str(task / ("review-" + key + ".md")), **focus)
     info["owners"] = owners(role, info["categories"])
+    may_approve = (verified and data.get("plan_valid", True) and
+                   view.get("package", {}).get("status") != "mismatch" and not active)
+    info["draft_format"] = dict(
+        name=Path(info["draft"]).name, verdicts=["changes", "limited"] + (["ok"] if may_approve else []),
+        pending={label:["repeat", "closed"] for label in pending},
+        new_origins=["missed", "regression", "new-fact"] if history else ["initial"],
+        categories=PLAN_CATEGORIES if role == "plan" else CATEGORIES,
+        axes=["axis " + axis + " | " for axis in AXES[role]])
     if role == "plan":
         info["plan_check"] = lint
     else:
@@ -695,12 +721,15 @@ def submit_locked(root, change, force, key, started, expect, io, wait=None):
     body = raw if raw.endswith("\n") else raw + "\n"
     run_facts = []
     info, data = prepare(root, change, force, expect, run_facts=run_facts)
+    require(info["route"].get("action") != "recover-mutation", "Unverified. Unresolved mutation. Restore the original first.")
     require(info["mode"] != "existing", "Review already submitted. Check the current report.")
     require(key == info["key"] and draft == Path(info["draft"]), "Review snapshot changed")
     path = Path(info["report"])
     lines = body.splitlines()
     require(lines and lines[0] in ("ok", "changes", "limited") and "independent: yes" in lines
             and MARK not in body, "Expected independent review")
+    require(not any(re.search(r"\|\s*(?:<[^>]+>|\[QA-DRAFT\]|\.{3}|…|TBD|TODO)\s*$", line, re.I)
+                    for line in lines), "Replace review placeholders with observed facts")
     require(info["evidence_ok"] or lines[0] != "ok", "Unverified mutation or run evidence")
     if info["evidence_mode"] in ("manual-review-required", "mixed") and lines[0] == "ok":
         manual = [line.partition(" | ")[2] for line in lines if line.startswith("manual checked | ")]
@@ -760,6 +789,12 @@ def submit_locked(root, change, force, key, started, expect, io, wait=None):
             opened[name] = reason[0]
     require(axes == set(info["axes"]) and closed == set(info["pending"]) - opened.keys()
             and (lines[0] == "ok") == (not opened), "Missing axes or unresolved findings")
+    if info["prior"] and info["diagnostic"].get("failed") == "runtime":
+        prior = receipt(Path(info["prior"]))
+        if prior and prior.get("diagnostic") == info["diagnostic"]:
+            previous = set(groups(prior)["evidence"])
+            require(not previous or previous.intersection(categories["evidence"]),
+                    "Keep the unresolved runtime evidence ID with repeat until it is rechecked")
     for ids in categories.values():
         ids.sort()
     clock = handoff.timing(started, wait)
@@ -780,6 +815,7 @@ def submit_locked(root, change, force, key, started, expect, io, wait=None):
             and inputs_for(path.parent) == reviewed_inputs(data),
             "Recheck the current review snapshot")
     return dict(result=lines[0], report=str(path), mode=info["mode"], reason=info["reason"],
+                checkpoint=handoff.checkpoint(after, role, clock, proof=data, view=data.get("observations")),
                 categories=categories, owners=owners(role, categories),
                 current=after["current"], route=after["route"], **clock)
 

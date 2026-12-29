@@ -27,6 +27,11 @@ class ReviewRoutes(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.root = home / "module"
+        fixture = self.root / "node_modules/jest/bin/jest.js"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("throw Error('must never be run')")
+        (home / "node").symlink_to(sys.executable)
+        os.environ.update(PATH=str(home) + os.pathsep + os.environ.get("PATH", ""), NODE_OPTIONS="")
         self.change = self.root / "openspec/changes/price"
         delta = self.change / "specs/cost"
         delta.mkdir(parents=True)
@@ -63,7 +68,14 @@ class ReviewRoutes(unittest.TestCase):
             return flow.publish(self.root, None, role, name, flow.timing(None))
         if role == "apply" and "begin" in self.state()["current"] and "qa-batch:" not in text:
             text += "\n" + manual_evidence(self.state()) + "\n" + run_evidence(self.task, refresh=True)
+            return self.deliver(text)
         Path(self.state()["next"][role]).write_text(text + "\n")
+
+    def deliver(self, text):
+        state = self.state()
+        Path(state["delivery"]["draft"]).write_text(text)
+        flow = review.handoff.helper("qa-explore/scripts/workflow.py")
+        return flow.deliver(state, state["delivery"]["key"], flow.timing(None))
 
     def enter_tests(self):
         self.submit(self.preview(expect="plan"), "ok")
@@ -272,11 +284,11 @@ class ReviewRoutes(unittest.TestCase):
         self.tasks.write_text(self.tasks.read_text().replace("[ ]", "[x]"))
         (self.root / "price.test.js").write_text("test('adds 1', () => expect(add(1)).toBe(2))\n")
         proof = manual_evidence(self.state())
-        Path(self.state()["next"]["apply"]).write_text("partial\n" + proof)
+        self.deliver("partial\n" + proof)
         first = self.preview()
         self.submit(first, "changes", "open E1 initial evidence | need both run results")
         self.record("verify", "discussion\nWaiting for both runs")
-        Path(self.state()["next"]["apply"]).write_text("done\n" + proof + "\n" + run_evidence(self.task))
+        self.deliver("done\n" + proof + "\n" + run_evidence(self.task))
         info = self.preview()
         self.assertEqual((info["mode"], info["pending"], info["added"]), ("focus", ["E1"], ["apply", "qa-runs"]))
         self.assertFalse(info["changed"])
@@ -441,7 +453,8 @@ class ReviewRoutes(unittest.TestCase):
     def test_no_new_full_review_for_unchanged_unverified_facts(self):
         self.enter_tests()
         log = self.task / "mutations.md"
-        log.write_text("АКТИВНА | fixture\nСНЯТА | fixture\n")
+        # A closed pair with no matching proof is reviewable. An active mutation is not.
+        log.write_text("АКТИВНА | fixture | price.js\nСНЯТА | fixture | price.js\n")
         info = self.preview()
         self.assertFalse(info["evidence_ok"])
         self.submit(info, "changes", "open E1 initial evidence | incomplete restore log")

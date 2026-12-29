@@ -13,8 +13,8 @@ sys.dont_write_bytecode = True
 source = Path(__file__).resolve().with_name('plan_check.py')
 _modules = {}
 _self = sys.modules.get(__name__) if __name__ == '__main__' else None
-KIT_VERSION = "2026.12.28.3"
-RECEIPT_VERSION = 3
+KIT_VERSION = "2026.12.29.1"
+RECEIPT_VERSION = 4
 ROLES = ('plan', 'begin', 'apply', 'tests', 'verify')
 PATTERN = re.compile(r'(\d{4,})-(plan|begin|apply|tests|verify)-([a-f0-9]{16})-([a-f0-9]{16})-([a-f0-9]{16})\.md')
 VERDICTS = {'plan': {'ok', 'changes', 'limited'}, 'begin': {'started'},
@@ -207,22 +207,56 @@ def blocking_fixes(report):
     return any(categories.get(k) for k in ("test_fixes", "plan_fixes", "unclassified"))
 
 
-def recheck(state, diagnostics=None):
+def recheck(state, diagnostics=None, *, prepared=None, reuse=None):
     """Is the reviewed input unchanged? Keeping a limitation does not mean approving it."""
-    if ("tests" not in state["current"] or state["questions"].get("pending") or state["questions"].get("issues")
-            or state["reports"]["tests"]["result"] != "ok" and "categories" not in state["reports"]["tests"]):
+    if "tests" not in state["current"] or state["questions"].get("pending") or state["questions"].get("issues"):
         return None
+    if "categories" not in state["reports"]["tests"]:
+        return False
     if "verify" in state["current"] and state["reports"]["verify"]["result"] == "final":
         return True
     try:
-        info, _ = helper("test-review/scripts/review_scope.py").prepare(
-            Path(state["module"]), state["change"], expect="tests")
+        info, data = helper("test-review/scripts/review_scope.py").prepare(
+            Path(state["module"]), state["change"], expect="tests", prepared=prepared)
         if diagnostics is not None:
             diagnostics.update(info.get("diagnostic") or {})
-        return (info["mode"] == "existing" and info["report"] == state["reports"]["tests"]["path"]
+        same = (info["mode"] == "existing" and info["report"] == state["reports"]["tests"]["path"]
                 and (info["result"] != "ok" or info.get("evidence_ok") is True))
+        if same and reuse is not None and info.get("evidence_ok") and not blocking_fixes(state["reports"]["tests"]):
+            helper("qa-explore/scripts/evidence.py").recommend(state, data, helper, reuse, prepared[1])
+        return same
     except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, RuntimeError):
         return False
+
+
+def reviewed_limit(state, diagnostic):
+    """Only a fresh, explicit limitation can carry a disclosed loss into discussion."""
+    damaged = [v for v in diagnostic.get("integrity", {}).values() if v != "intact"]
+    tests = state["reports"].get("tests", {})
+    return not damaged or (tests.get("result") == "limited" and "unavailable" not in damaged
+                           and bool(tests.get("categories", {}).get("evidence")))
+
+
+def resolved(state, unchanged, diagnostic, active=False):
+    """Same priority at handoff, review, Verify and audit. Never infer approval from a route."""
+    route = state["route"]
+    if active:
+        return dict(action="recover-mutation", reason="Сначала восстановите исходник по журналу.")
+    if route["action"] in ("qa-update", "check-apply", "inspect-findings", "review-plan", "qa-apply"):
+        return route
+    broken = [k for k, v in diagnostic.get("integrity", {}).items() if v != "intact"]
+    if broken:
+        # An obsolete published opinion must be revisited before it can guide another delivery.
+        recall = unchanged is False and ("verify" in state["current"] or
+                                        state["reports"].get("tests", {}).get("result") == "ok")
+        return dict(action="review-tests" if recall else "collect-evidence",
+                    reason="Сначала сверьте исходные файлы Apply. Проблема в " +
+                    ", ".join(sorted(broken)) + ". Не сдавайте прежний Verify.")
+    if unchanged is False:
+        return dict(action="review-tests", reason="Прежнее заключение неактуально. Сверьте данные в независимом test-review до Verify.")
+    if diagnostic.get("failed") == "runtime" and route["action"] == "collect-evidence":
+        return dict(action="collect-evidence", reason="Сверьте среду автора и рецензента без Jest. Не повторяйте Apply без новых фактов.")
+    return route
 
 
 def route(chain, current, questions, pid):
@@ -299,6 +333,16 @@ def route(chain, current, questions, pid):
     return step('inspect-verify', 'Разобрать ограничения Verify до следующего этапа.')
 
 
+def chat_for(action):
+    if action in ("review-plan", "review-tests", "inspect-findings"):
+        return "independent-review"
+    if action == "qa-update":
+        return "plan-author"
+    if action in ("qa-apply", "collect-evidence", "check-apply", "recover-mutation", "qa-verify", "inspect-verify"):
+        return "implementation-author"
+    return "team"
+
+
 def delivery_key(state):
     return fingerprint([state['next']['apply'], state['reports'], state['questions']])
 
@@ -359,7 +403,8 @@ def checked_update(task, pid, start, sid):
             and data.get('begin') == start['digest'] and data.get('state') == sid)
 
 
-def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, history=None, for_chat=False, task_status=False):
+def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, history=None, for_chat=False,
+            task_status=False, refresh=True):
     base = locate(root, change)
     if "review_mode" in base:
         return base
@@ -376,7 +421,7 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
     base['questions'] = oq.inspect_questions(folder, task)
     fid = fingerprint([str(root), {p: d for p, d in inventory.items() if not p.startswith(prefix)}])
     sid = fingerprint([pid, fid, inventory[prefix + 'tasks.md']])
-    if for_chat and history is None:
+    if (refresh or for_chat) and history is None:
         history = {}
     context = {} if for_chat else None
     last, chain = reports(task, history, context=context)
@@ -467,21 +512,32 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
     if 'begin' in current:
         key = delivery_key(state)
         state['delivery'] = dict(key=key, draft=str(task / ('apply-draft-' + key + '.md')))
+    if refresh and ("begin" in current or for_chat):
+        diag = {}
+        active = helper("qa-apply/scripts/mutation_runner.py").unfinished(task)
+        reuse = {} if for_chat else None
+        unchanged = False if active else recheck(state, diag, prepared=(state, inventory, history), reuse=reuse)
+        state["route"] = resolved(state, unchanged, diag, active)
+        if for_chat:
+            state["active_mutation"] = active
+            if unchanged is False and "verify" in current and chain["verify"]["result"] == "discussion":
+                state["current"] = [role for role in current if role != "verify"]
+                state["stale_verdict"] = "discussion"
+            state["reuse"] = reuse or dict(status="inspect", reason=(
+                "recover-mutation" if active else diag.get("failed") or
+                ("review-changed" if unchanged is False else "no-eligible-delivery")))
+            state["lockfiles"] = [f for f in ("package-lock.json", "npm-shrinkwrap.json") if f in inventory]
+            state["chat"] = chat_for(state["route"]["action"])
+            state["review_status"] = dict(unchanged=unchanged, diagnostic=diag,
+                discussion_allowed=bool(unchanged and not active and reviewed_limit(state, diag) and
+                                        not blocking_fixes(chain["tests"])))
     if for_chat:
         state['kit'] = KIT_VERSION
         if state.get("version_issue"):
             state["compatibility"] = "Read history only. Use one kit version. Renew " + state["version_issue"] + " review."
         try:
             runner = helper('qa-apply/scripts/mutation_runner.py')
-            state['active_mutation'] = runner.unfinished(task)
-            accepted = False
-            if state['active_mutation']:
-                state['route'] = dict(action='recover-mutation', reason='Сначала восстановите исходник по журналу.')
-            elif task_status:
-                unchanged = recheck(state)
-                accepted = unchanged and chain['tests']['result'] == 'ok'
-                if unchanged is False:
-                    state['route'] = dict(action='review-tests', reason='Сверьте актуальность доказательств до продолжения.')
+            accepted = task_status and state["review_status"]["unchanged"] and chain['tests']['result'] == 'ok'
             rows = runner.task_map(folder / "tasks.md")
             state['progress'] = helper('qa-explore/scripts/layout.py').progress(
                 folder, runner, detail=task_status, rows=rows,
@@ -518,6 +574,24 @@ def inspect(root, change=None, *, capture_files=None, capture_snapshot=None, his
         if candidate:
             state["show_candidate"] = candidate
     return state
+
+
+def checkpoint(state, role, metrics, *, proof=None, view=None):
+    """After successful publication only. A statistics error must never invite another submission."""
+    try:
+        io = helper("qa-apply/scripts/mutation_io.py")
+        filename = Path(state["reports"][role]["path"]).name
+        number = int(PATTERN.fullmatch(filename)[1])
+        facts = helper("qa-explore/scripts/delivery.py").compact(view) if view else None
+        data = helper("qa-explore/scripts/summary.py").snapshot(
+            state, role, number, metrics, io, proof=proof, observations=facts)
+        folder = io.local(Path(state["task"]) / "status")
+        folder.mkdir(mode=0o700, exist_ok=True)
+        target = io.local(folder / f"{number:04d}.json")
+        io.put(target, dict(data, kit=KIT_VERSION, schema=RECEIPT_VERSION))
+        return str(target)
+    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError, RuntimeError, OverflowError):
+        return None
 
 
 def expect(state, expected, plan_id=None):

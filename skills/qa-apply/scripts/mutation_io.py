@@ -1,5 +1,6 @@
 """Local files, interruption handling and guarded source restoration for one writer."""
 import contextlib
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -387,16 +388,42 @@ def verified_runtime(root, parts=None):
         raise RuntimeUnavailable(component) from error
 
 
+_delivery_dependencies = ContextVar("delivery_dependencies", default=None)
+
+
+@contextlib.contextmanager
+def delivery_dependencies():
+    """One read-only, locked delivery may compare the previous and proposed reports.
+
+    Never span a test launch, a mutation, or the next command.
+    """
+    token = _delivery_dependencies.set({})
+    try:
+        yield
+    finally:
+        _delivery_dependencies.reset(token)
+
+
 def runtime(root, parts=None, timings=None):
     start = time.monotonic()
     command = executable(root)
     here = Path(__file__).resolve()
     helpers = (here, here.with_name("mutation_runner.py"), here.parents[2]/"unit-tests/scripts/mutation_check.py",
                here.with_name("circus27.py"), here.with_name("circus27.cjs"), here.with_name("assertions27.cjs"),
-               here.with_name("hook_probe.cjs"), here.parents[2]/"unit-tests/scripts/spec_coverage.py")
+               here.with_name("hook_probe.cjs"), here.parents[2]/"unit-tests/scripts/spec_coverage.py",
+               here.parents[2]/"unit-tests/scripts/coverage_gate.py", here.parents[2]/"unit-tests/scripts/verify_evidence.py",
+               here.parents[2]/"test-review/scripts/review_scope.py", here.parents[2]/"test-review/scripts/property_review.py",
+               *(here.parents[2]/"qa-explore/scripts"/(name + ".py") for name in
+                 ("handoff", "plan_check", "plan_lint", "layout", "delivery", "workflow", "evidence", "questions")))
     binary = digest_file(Path(command[0]))
     ready = time.monotonic()
-    dependencies = dependency_hash(root)
+    sample = _delivery_dependencies.get()
+    if sample is not None and root in sample:
+        dependencies = sample[root]
+    else:
+        dependencies = dependency_hash(root)
+        if sample is not None:
+            sample[root] = dependencies
     measured = time.monotonic()
     checks = [digest_file(file(p)) for p in helpers]
     if timings is not None:

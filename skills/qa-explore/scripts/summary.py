@@ -39,6 +39,9 @@ def event(role, seq, row, result=None):
                 finish=end if seconds(end) and (not seconds(start) or end >= start) else None,
                 seconds=total if seconds(total) else None, wait=wait if recorded else None,
                 resumed=row.get("resumed") if type(row.get("resumed")) is bool else None, phases=part,
+                reused_start=row.get("reused_start") is True,
+                environment_changes=[key for key in ("settings", "locale", "paths", "terminal")
+                                     if key in (row.get("environment_changes") or [])],
                 mode=row.get("mode") if row.get("mode") in ("full", "focus") else None,
                 result=result if result in ("ok", "changes", "limited", "started", "done", "partial",
                                              "final", "discussion", "blocked", "review-plan", "review-tests") else None)
@@ -84,6 +87,7 @@ def timeline(events):
     return dict(span=last-first if last is not None else None, covered=covered if ordered else None,
                 unassigned=sum(gaps) if last is not None else None, largest_gaps=sorted(gaps, reverse=True)[:3],
                 gaps=boundaries, overlaps=overlaps, repeated_starts=repeated, missing=len(events)-len(ordered),
+                invalid_resume=sum(e.get("reused_start", False) for e in events),
                 waiting_unknown=sum(e["wait"] is None for e in events),
                 first_verdict=cr-first if cr is not None and first is not None else None,
                 start_stage=initial["stage"] if initial else None,
@@ -106,10 +110,6 @@ def current(state, proofs, io, rechecked=None, active_mutation=False):
     categories = [p.get("categories") or {} for p in proofs.values()]
     pending = bool(state["questions"].get("pending") or state["questions"].get("issues"))
     route = state["route"]["action"]
-    if active_mutation:
-        route = "recover-mutation"
-    elif rechecked is False:
-        route = "review-tests"
     safe = route if route in ("qa-update", "qa-apply", "qa-verify", "review-tests", "review-plan",
                               "collect-evidence", "team-decision", "inspect-findings", "check-apply",
                               "complete", "inspect-verify", "recover-mutation") else None
@@ -136,6 +136,10 @@ def current(state, proofs, io, rechecked=None, active_mutation=False):
                 reviewed_scenarios=len(mutation.get("scenarios", mutation["targets"])) if confirmed else None,
                 reviewed_individual=len(mutation.get("manual", [])) if confirmed else None,
                 pending_checks=[k for k in FAILURES if k in diagnostic.get("pending", [])],
+                integrity={k:v for k,v in diagnostic.get("integrity", {}).items()
+                           if k in (*FAILURES, "package", "index") and v in ("intact", "changed", "missing", "unavailable")},
+                environment=[k for k in ("settings", "locale", "paths", "terminal", "other")
+                             if k in diagnostic.get("environment", [])],
                 failed=failure if failure in FAILURES else None,
                 components=[k for k in COMPONENTS if k in diagnostic.get("components", [])])
 
@@ -144,7 +148,7 @@ def storage(task):
     """Count ordinary files inside one change. Never walk through links or disclose filenames."""
     files = size = skipped = 0
     allocated = 0
-    sections = {"tmp":0, "backups":0, "other":0}
+    sections = {"tmp":0, "backups":0, "installs":0, "other":0}
     queue = [task] if task.exists() else []
     while queue:
         try:
@@ -155,8 +159,11 @@ def storage(task):
                     elif entry.is_file(follow_symlinks=False):
                         stat = entry.stat(follow_symlinks=False)
                         size += stat.st_size
-                        category = {"tmp":"tmp", "mutation-backup":"backups"}.get(
-                            Path(entry.path).relative_to(task).parts[0], "other")
+                        parts = Path(entry.path).relative_to(task).parts
+                        category = {"tmp":"tmp", "mutation-backup":"backups"}.get(parts[0], "other")
+                        if parts[0].startswith("clean-install-") or (
+                                parts[0] == "tmp" and len(parts) > 1 and parts[1].startswith("clean-install-")):
+                            category = "installs"
                         sections[category] += stat.st_size
                         if allocated is not None:
                             allocated = allocated + stat.st_blocks * 512 if hasattr(stat, "st_blocks") else None
@@ -166,6 +173,26 @@ def storage(task):
         except OSError:
             skipped += 1
     return dict(files=files, bytes=size, skipped=skipped, allocated_bytes=allocated, section_bytes=sections)
+
+
+def snapshot(state, role, number, metrics, io, *, proof=None, observations=None):
+    """A small historical record, readable when the client cannot run the tools. Never a gate."""
+    data = event(role, number, metrics, state["reports"][role]["result"])
+    duration = {k:data[k] for k in ("seconds", "wait", "resumed", "phases")}
+    duration["work"] = None if data["wait"] is None else data["seconds"] - data["wait"]
+    duration.update(reused_start=data["reused_start"], environment_changes=data["environment_changes"])
+    proofs = {role: proof} if proof else {}
+    now = current(state, proofs, io)
+    summary = dict(source="saved", fresh=False, stage=role, number=number, result=data["result"],
+                   time=duration, recorded_route=now["route"], questions=now["open_questions"],
+                   tasks=now["tasks"], apply=now["apply"], tests=now["tests"])
+    if proof:
+        summary.update(findings=now["open_findings"], failed=now["failed"], components=now["components"],
+                       pending_checks=now["pending_checks"], integrity=now["integrity"], environment=now["environment"],
+                       evidence_verified=proof.get("verified") is True if role == "tests" else None)
+    if observations:
+        summary["observations"] = observations
+    return summary
 
 
 def readable(summary, state):
@@ -183,7 +210,7 @@ def readable(summary, state):
                              else "Недоступен до final."),
              "- Актуальная цепочка. " + (" → ".join(
                  "[" + key + "](" + Path(state["reports"][key]["path"]).name + ")"
-                 for key in state["current"]) or "нет"),
+                 for key in state["current"] if key != "verify" or verdict) or "нет"),
              "- История. Снимки before, review-sources, журнал и первичные JSON нужны для сверки и возврата. "
              "Временные материалы в tmp не удалять автоматически."]
     if now["active_mutation"]:
@@ -195,7 +222,11 @@ def readable(summary, state):
     if now["suites"]:
         lines.append("- Тесты по данным ревью. " + ", ".join(f"{k} {v}" for k, v in now["suites"].items()))
     if now["failed"]:
-        lines.append("- Следующий шаг автора. Сверить сохранённые доказательства в согласованной среде.")
+        if now["environment"]:
+            lines.append("- Различия окружения по группам. " + ", ".join(now["environment"]) + ".")
+        if now["integrity"]:
+            lines.append("- Наличие и совпадение файлов без оценки смысла. " +
+                         ", ".join(f"{k} {v}" for k, v in now["integrity"].items()) + ".")
         lines.append("- Подтверждение остановлено на " + now["failed"] +
                      (" (" + ", ".join(now["components"]) + ")" if now["components"] else "") + ".")
         if now["pending_checks"]:
@@ -207,6 +238,8 @@ def readable(summary, state):
               f"вне интервалов {show(stats['unassigned'])}. Причины пауз неизвестны.",
               f"- Пересечений {stats['overlaps']}, повторных стартов {stats['repeated_starts']}, "
               f"без корректных границ {stats['missing']}. Суммы строк могут пересекаться."]
+    if stats["invalid_resume"]:
+        lines.append(f"- Повторно передан прежний старт Apply. Длительность неизвестна в {stats['invalid_resume']} случаях.")
     for row in stats["stages"]:
         if row["stage"] == "apply" and (row["phases"] or row["resumed"]):
             kind = {True:"продолжение", False:"начало", None:"старт неизвестен"}[row["resumed"]]

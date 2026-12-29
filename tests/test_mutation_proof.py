@@ -16,6 +16,16 @@ runner = importlib.util.module_from_spec(module)
 module.loader.exec_module(runner)
 
 
+def coverage_map(source, total=1, covered=1):
+    """Synthetic Istanbul map with one counter of each kind per line."""
+    ids = list(map(str, range(total)))
+    hits = {k: int(int(k) < covered) for k in ids}
+    coords = {k: dict(start=dict(line=int(k) + 1, column=0)) for k in ids}
+    return {str(source): dict(statementMap=coords, s=hits, fnMap=coords, f=hits,
+                              branchMap={k: dict(locations=[coords[k]]) for k in ids},
+                              b={k: [n] for k,n in hits.items()})}
+
+
 def run_evidence(task, *, refresh=False):
     """Files for routing and hash comparisons only. No simulated Jest result is valid for final."""
     folder = task / "coverage-proof/combined"
@@ -52,6 +62,8 @@ def run_evidence(task, *, refresh=False):
                 value = dict(success=True, wasInterrupted=False, startTime=started, testResults=rows,
                              numPassedTests=tests, numTotalTests=tests,
                              numPassedTestSuites=len(rows), numTotalTestSuites=len(rows))
+                if path.name == "run.json":
+                    value["coverageMap"] = coverage_map(source)
             path.write_text(json.dumps(value))
     return "qa-runs: " + json.dumps(paths)
 
@@ -65,7 +77,7 @@ def manual_evidence(state, labels=None):
     for label, row in tasks.items():
         if not row["done"] or (labels is not None and label not in labels):
             continue
-        source = next(p for p in root.glob("*.js") if not runner.TEST.search(p.name))
+        source = next(p for p in root.glob("*.js") if not runner.TEST.search(p.name) and ".config." not in p.name)
         target = root / row["file"]
         lines = target.read_text().splitlines()
         line = next(i for i, value in enumerate(lines, 1) if ".toBe(" in value)
